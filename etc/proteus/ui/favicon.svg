@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="Proteus — rotating-exit gateway">
+  <title>Proteus</title>
+  <desc>The Proteus P: the brand's bold monospace capital P (DejaVu Sans Mono Bold) in amber on a charcoal tile.</desc>
+
+  <!-- slot-card tile, warm charcoal with a hairline frame (brand #1B1815 / #4A4436) -->
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#1B1815" stroke="#4A4436" stroke-width="2.5"/>
+
+  <!-- the P: the exact DejaVu Sans Mono Bold 'P' glyph from the web UI wordmark, amber #E0883C.
+       Font coords (upem 2048, bbox 162..1147 x 0..1493) are flipped to SVG y-down and scaled
+       to a 44px-tall mark centered in the tile. Two subpaths; evenodd keeps the bowl hollow. -->
+  <g transform="translate(17.5 10) scale(0.029471 -0.029471) translate(-162 -1493)"
+     fill="#E0883C" fill-rule="evenodd">
+    <path d="M457 1245V807H578Q723 807 781.5 856Q840 905 840 1026Q840 1147 781.5 1196Q723 1245 578 1245Z
+             M162 1493H567Q876 1493 1011.5 1383Q1147 1273 1147 1026Q1147 779 1011.5 669Q876 559 567 559H457V0H162Z"/>
+  </g>
+</svg>

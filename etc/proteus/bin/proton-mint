@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""
+proteus-proton-mint — WireGuard config minter for Proton VPN (persistent, fixed
+per-slot key pool).
+
+Each slot (proton-1..N, dns-6) owns ONE persistent WireGuard key, registered
+with Proton exactly once and stored under KEYS_DIR/<slot>.ed25519. Rotation
+changes only the SERVER: we reuse the slot's key and write a fresh config
+pointing at a newly-picked exit. We never re-POST an already-registered key —
+Proton rejects that with HTTP 409 "fingerprint conflict".
+
+Why persistent, not session mode: Proton's default (session) certificate binds
+ONE active key per login session. proteus runs 5+1 concurrent tunnels; sharing
+that single session key across many exits makes Proton's control plane de-auth
+the key across servers, producing ~15s rolling WireGuard session blackouts on
+every slot (root cause of the 2026-08 open-meteo flakiness). A persistent
+certificate (Mode=persistent + a unique DeviceName) registers an independent,
+edge-accepted device key that coexists with the others; each still counts as
+one concurrent connection against the account limit. Distinct keys => no
+cross-server de-auth. Persistent device entries are prunable only via
+account.protonvpn.com (DELETE needs full web-login scope).
+
+The keyfile is written only AFTER a successful registration, so "keyfile
+exists" is authoritative for "this slot's key is registered" — a mint whose
+POST failed leaves no keyfile and is retried next run.
+
+Usage:
+  proton-mint --slot proton-1 [--country US] [--streaming|--no-streaming]
+              [--out-dir /etc/proteus/wg/proton/auto]
+  proton-mint --slot proton-1 --force-new-key   # regenerate + re-register
+  proton-mint --list                            # list persistent devices
+  proton-mint --refresh-app-version             # update the app version from versions.yml
+
+Exit codes:
+  0 success (config path on stdout)   1 not authenticated (run proton-bootstrap)
+  2 no suitable server                3 register/cert failed
+  4 mint lock timeout                 5 app version retired and no newer version found;
+                                        with --refresh-app-version: versions.yml unreadable
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import datetime
+import fcntl
+import json
+import os
+import random
+import sys
+import time
+from pathlib import Path
+
+from serverlist_cache import repair as repair_serverlist_cache
+import app_version
+import ledger
+import mint_logic
+
+MINT_LOCK_PATH = "/run/proteus-mint.lock"
+MINT_LOCK_TIMEOUT_S = 120
+KEYS_DIR = "/etc/proteus/wg/proton/keys"
+# Persistent certificate lifetime. Proton allows up to 365 days for persistent
+# devices; we mint at the max so cert refresh is a once-a-year concern handled
+# by --force-new-key (which registers a fresh key — the only way, since an
+# already-registered key can't be re-certified: HTTP 409).
+CERT_DURATION_MIN = 525600  # 365 days
+
+
+def acquire_mint_lock(path: str = MINT_LOCK_PATH, timeout_s: int = MINT_LOCK_TIMEOUT_S):
+    """Block until we hold an exclusive lock on `path`, or raise on timeout.
+    Serializes all mints — proton-vpn-core shares a ~23 MB serverlist cache and
+    two concurrent fetchers corrupt it (see gotchas.md)."""
+    f = open(path, "w")
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return f
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                f.close()
+                raise TimeoutError(f"could not acquire mint lock {path} within {timeout_s}s")
+            time.sleep(0.5)
+
+
+# Force proton-sso onto the JsonFiles keyring (headless: no DBus/SecretService).
+from proton.sso import ProtonSSO
+_sso_orig_init = ProtonSSO.__init__
+def _sso_init_json(self, *args, **kwargs):
+    kwargs.setdefault("keyring_backend_name", "json")
+    _sso_orig_init(self, *args, **kwargs)
+ProtonSSO.__init__ = _sso_init_json
+
+from proton.vpn.core.api import ProtonVPNAPI
+from proton.vpn.core.session_holder import ClientTypeMetadata, SessionHolder
+from proton.vpn.session.servers import ServerFeatureEnum
+from proton.vpn.session.key_mgr import KeyHandler
+from proton.vpn.session.utils import rest_api_request
+
+# Impersonate the official Proton VPN Linux GUI app (version gate, see bootstrap).
+# The library builds the header once per session from the client metadata, so
+# a retry with a newer version (app_version.run_with_refresh) needs a new
+# ProtonVPNAPI built from client_metadata(new_version).
+SessionHolder._get_app_version_header_value = staticmethod(lambda meta: f"linux-vpn@{meta.version}")
+
+
+def client_metadata(version: str) -> ClientTypeMetadata:
+    return ClientTypeMetadata(type="gtk", version=version, architecture="x86_64")
+
+WG_CLIENT_ADDRESS = "10.2.0.2/32"
+WG_DNS = "10.2.0.1"
+WG_PORT = 51820
+
+
+def pick_server(server_list, country: str, require_streaming: bool, user_tier: int):
+    candidates = []
+    for logical in server_list.logicals:
+        if not logical.enabled:
+            continue
+        if logical.exit_country.upper() != country.upper():
+            continue
+        if logical.tier > user_tier:
+            continue
+        if require_streaming and ServerFeatureEnum.STREAMING not in logical.features:
+            continue
+        if logical.load is not None and logical.load > 85:
+            continue
+        physicals = [p for p in logical.physical_servers if p.enabled and p.x25519_pk and p.entry_ip]
+        if not physicals:
+            continue
+        candidates.append((logical, physicals))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda c: (c[0].load if c[0].load is not None else 100,
+                                    c[0].score if c[0].score is not None else 999))
+    top = candidates[: max(5, len(candidates) // 10)]
+    logical, physicals = random.choice(top)
+    return logical, random.choice(physicals)
+
+
+def render_wg_conf(*, private_key: str, server_pk: str, endpoint_ip: str) -> str:
+    return (
+        "[Interface]\n"
+        f"PrivateKey = {private_key}\n"
+        f"Address = {WG_CLIENT_ADDRESS}\n"
+        f"DNS = {WG_DNS}\n"
+        "\n"
+        "[Peer]\n"
+        f"PublicKey = {server_pk}\n"
+        "AllowedIPs = 0.0.0.0/0\n"
+        f"Endpoint = {endpoint_ip}:{WG_PORT}\n"
+        "PersistentKeepalive = 25\n"
+    )
+
+
+def _keyfile(slot: str) -> Path:
+    return Path(KEYS_DIR) / f"{slot}.ed25519"
+
+
+def _markerfile(slot: str) -> Path:
+    return Path(KEYS_DIR) / f"{slot}.registered"
+
+
+async def do_list(session) -> int:
+    """Print a summary of the account's persistent devices."""
+    try:
+        resp = await rest_api_request(session, "/vpn/v1/certificate/all?Mode=persistent")
+    except Exception as e:
+        if app_version.is_retired(e):
+            raise app_version.Retired(str(e)) from e
+        print(f"list failed: {e}", file=sys.stderr)
+        return 3
+    certs = resp.get("Certificates", []) if isinstance(resp, dict) else []
+    print(f"persistent devices: {len(certs)}")
+    for c in certs:
+        exp = c.get("ExpirationTime")
+        exp_h = datetime.datetime.utcfromtimestamp(exp).strftime("%Y-%m-%d") if exp else "?"
+        print(f"  {c.get('DeviceName','?'):24s} serial={c.get('SerialNumber','?'):14s} expires={exp_h}")
+    return 0
+
+
+def netshield_level() -> int:
+    """Configurable NetShield level (0=off, 1=malware, 2=malware+ads+trackers).
+    Read from the environment, then the UI overlay, then proteus.env; default 2.
+
+    NOTE: NetShield filters at Proton's in-tunnel DNS (10.2.0.1), and proteus'
+    unbound now forwards "." there over the dns-6 tunnel, so this level applies to
+    EVERY client lookup rather than only to traffic that happens to resolve via a
+    Proton tunnel. In particular the dns-6 slot's certificate is what decides what
+    clients can resolve at all. It's baked into the certificate at KEY
+    REGISTRATION, so an already-registered slot needs a fresh key
+    (--force-new-key) to pick up a changed level."""
+    v = os.environ.get("PROTEUS_NETSHIELD_LEVEL")
+    if v is None:
+        for f in ("/etc/proteus/proteus.env", "/etc/proteus/proteus-local.env"):
+            try:
+                with open(f) as fh:
+                    for line in fh:
+                        if line.startswith("PROTEUS_NETSHIELD_LEVEL="):
+                            v = line.split("=", 1)[1].strip().strip('"')
+            except OSError:
+                pass
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        n = 2
+    return n if n in (0, 1, 2) else 2
+
+
+async def register_persistent(session, kh: KeyHandler, device_name: str,
+                              netshield: int = 2) -> dict:
+    """POST a persistent certificate for a fresh key. Raises on failure."""
+    body = {
+        "ClientPublicKey": kh.ed25519_pk_pem,
+        "ClientPublicKeyMode": "EC",
+        "Mode": "persistent",
+        "DeviceName": device_name,
+        "Duration": f"{CERT_DURATION_MIN} min",
+        "Features": {"NetShieldLevel": netshield, "RandomNAT": False,
+                     "PortForwarding": False, "SplitTCP": True},
+    }
+    return await rest_api_request(session, "/vpn/v1/certificate", jsondata=body)
+
+
+async def run(args: argparse.Namespace, version: str) -> int:
+    api = ProtonVPNAPI(client_type_metadata=client_metadata(version))
+    if not api.is_user_logged_in():
+        print("not logged in — run proton-bootstrap first", file=sys.stderr)
+        return 1
+    session = api._session_holder.session
+
+    if args.list:
+        return await do_list(session)
+
+    if not args.slot:
+        print("--slot is required (or use --list)", file=sys.stderr)
+        return 2
+
+    try:
+        sl = await session.fetch_server_list()
+    except Exception as e:
+        if app_version.is_retired(e):
+            raise app_version.Retired(str(e)) from e
+        print(f"server list fetch failed: {e}", file=sys.stderr)
+        return 2
+
+    user_tier = api.user_tier if api.user_tier is not None else 0
+    pick = None
+    cands = mint_logic.candidate_servers(sl.logicals, args.country, args.streaming, user_tier,
+                                         ServerFeatureEnum.STREAMING)
+    use_legacy = True
+    if args.ledger:
+        try:
+            recs = ledger.load(args.ledger)
+            if recs:
+                now = int(time.time())
+                # The tier decides the canary standard and which 1005s ban a
+                # range; mint_logic.cf_mint_inputs says how. A 1005 is a ban
+                # on the whole hosting ASN, so the ledger's 24h memory of
+                # individual IPs is the wrong unit: without the range ban,
+                # exploration keeps drawing fresh neighbours out of a range
+                # that cannot pass, and the rotation ends all-fail.
+                canary_hosts = [ledger.host_of(u) for u in ledger.canary_urls(args.canaries_file)]
+                hosts, banned = mint_logic.cf_mint_inputs(
+                    recs, canary_hosts, now, args.quarantine_min_exits, args.cf_tier)
+                if banned:
+                    print(f"mint: {len(banned)} banned /16 ranges from 1005", file=sys.stderr)
+                # The same range-level reasoning pointing the other way:
+                # entry /16s that have produced a passing exit this week go
+                # first among candidates the ledger knows nothing about, so
+                # exploration starts where exits have actually come through.
+                good = ledger.good_prefixes(recs, now)
+                good24 = ledger.good_prefixes24(recs, now)
+                pick = mint_logic.choose(
+                    cands, records=recs, hosts=hosts, now=now, attempt=args.attempt,
+                    sibling_entries=[e for e in args.exclude_endpoints.split(",") if e],
+                    banned_prefixes=banned, good_prefixes=good, good_prefixes24=good24,
+                    pool_target=args.pool_target, explore_p=args.explore,
+                    reuse_min_s=args.reuse_min_s, log=lambda m: print(m, file=sys.stderr))
+                use_legacy = False
+            # else: empty or unreadable ledger — fall through to legacy.
+        except Exception as e:
+            print(f"ledger-aware selection failed: {e}; falling back to legacy pick", file=sys.stderr)
+            pick = None
+            use_legacy = True
+    if use_legacy:
+        # No --ledger, or empty/unreadable ledger, or ledger-aware
+        # selection blew up: legacy behaviour, unchanged.
+        pick = pick_server(sl, args.country, args.streaming, user_tier)
+    if not pick:
+        print(f"no servers matched country={args.country} streaming={args.streaming} tier={user_tier}",
+              file=sys.stderr)
+        return 2
+    logical, physical = pick
+
+    Path(KEYS_DIR).mkdir(parents=True, exist_ok=True)
+    os.chmod(KEYS_DIR, 0o700)
+    keyfile = _keyfile(args.slot)
+    device_name = args.device_name or f"proteus-{args.slot}"
+
+    # keyfile present (and no --force-new-key) == key already registered: reuse,
+    # rotate server only, NO re-POST (Proton 409s a re-registered key).
+    marker = None
+    if keyfile.exists() and not args.force_new_key:
+        kh = KeyHandler(base64.b64decode(keyfile.read_text().strip()))
+    else:
+        # Fresh key: register it persistently, and only persist the keyfile on
+        # success so a failed POST leaves nothing and is retried next run.
+        kh = KeyHandler()
+        try:
+            resp = await register_persistent(session, kh, device_name, args.netshield)
+        except Exception as e:
+            if app_version.is_retired(e):
+                raise app_version.Retired(str(e)) from e
+            print(f"persistent register failed for {args.slot}: {e}", file=sys.stderr)
+            return 3
+        if resp.get("Mode") != "persistent":
+            print(f"register for {args.slot}: expected Mode=persistent, got {resp.get('Mode')}",
+                  file=sys.stderr)
+            return 3
+        marker = {
+            "device_name": resp.get("DeviceName"),
+            "serial": resp.get("SerialNumber"),
+            "expiration": resp.get("ExpirationTime"),
+            "registered_at": int(time.time()),
+        }
+        keyfile.write_text(kh.ed25519_sk_str + "\n")
+        os.chmod(keyfile, 0o600)
+        _markerfile(args.slot).write_text(json.dumps(marker) + "\n")
+        os.chmod(_markerfile(args.slot), 0o600)
+        print(f"# registered persistent device {device_name} "
+              f"serial={marker['serial']} expires={marker['expiration']}", file=sys.stderr)
+
+    conf = render_wg_conf(
+        private_key=kh.x25519_sk_str,
+        server_pk=physical.x25519_pk,
+        endpoint_ip=physical.entry_ip,
+    )
+
+    ts = datetime.datetime.now().strftime("%Y%m%dT%H%M%S")
+    safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in logical.name)
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(out_dir, 0o700)
+    out_path = out_dir / f"{args.slot}-{safe_name}-{ts}.conf"
+    header = (
+        f"# proton-mint (persistent) {ts}\n"
+        f"# slot={args.slot}\n"
+        f"# device={device_name}\n"
+        f"# logical={logical.name}\n"
+        f"# exit_country={logical.exit_country}\n"
+        f"# physical_domain={physical.domain}\n"
+        f"# key_registered={'this-run' if marker else 'reused'}\n"
+    )
+    out_path.write_text(header + conf)
+    os.chmod(out_path, 0o600)
+    print(out_path)
+    return 0
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        print("run as root", file=sys.stderr)
+        return 2
+    p = argparse.ArgumentParser()
+    p.add_argument("--slot", help="e.g. proton-1 (required unless --list)")
+    p.add_argument("--country", default="US")
+    p.add_argument("--streaming", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--netshield", type=int, choices=(0, 1, 2), default=netshield_level(),
+                   help="0=off 1=malware 2=malware+ads+trackers (default from PROTEUS_NETSHIELD_LEVEL)")
+    p.add_argument("--out-dir", default="/etc/proteus/wg/proton/auto")
+    p.add_argument("--device-name", default=None)
+    p.add_argument("--force-new-key", action="store_true",
+                   help="regenerate + re-register this slot's key (cert refresh)")
+    p.add_argument("--list", action="store_true", help="list persistent devices and exit")
+    p.add_argument("--refresh-app-version", action="store_true",
+                   help="read the newest Proton app version from versions.yml (through a live "
+                        "slot), update the cache when newer, and exit")
+    p.add_argument("--ledger", default=None,
+                   help="exit ledger path; enables ledger-aware selection (rotate-slot.sh passes it)")
+    p.add_argument("--canaries-file", default=ledger.DEFAULT_CANARIES_FILE)
+    p.add_argument("--quarantine-min-exits", type=int, default=8)
+    p.add_argument("--cf-tier", default="mandatory",
+                   help="mandatory or advisory; anything but 'mandatory' is advisory: the canary "
+                        "verdicts, their 1005s included, stay out of the draw")
+    p.add_argument("--exclude-endpoints", default="",
+                   help="comma-separated entry IPs held by this slot and its siblings")
+    p.add_argument("--attempt", type=int, default=1, help="verdict-attempt number (odd attempts explore)")
+    p.add_argument("--pool-target", type=int, default=20)
+    p.add_argument("--explore", type=float, default=0.5)
+    p.add_argument("--reuse-min-s", type=int, default=604800)
+    args = p.parse_args()
+
+    try:
+        _mint_lock = acquire_mint_lock()  # noqa: F841 — held for process lifetime
+    except TimeoutError as e:
+        print(str(e), file=sys.stderr)
+        return 4
+
+    if args.refresh_app_version:
+        current = app_version.effective()
+        status, new, reason = app_version.refresh_status(current)
+        if status == "updated":
+            print(f"app version {current} -> {new} ({reason})")
+            return 0
+        print(f"app version {current}: {reason}")
+        # "current": versions.yml lists nothing newer. "failed": the fetch or
+        # the parse failed, and the version could not be checked.
+        return 0 if status == "current" else app_version.EXIT_RETIRED
+
+    action = repair_serverlist_cache()
+    if action != "valid":
+        print(f"serverlist cache: {action}", file=sys.stderr)
+
+    # A 5003 (retired app version) refreshes the version from versions.yml and
+    # retries once with a new session; see app_version.py.
+    return app_version.run_with_refresh(
+        lambda version: asyncio.run(run(args, version)),
+        app_version.effective(),
+        app_version.refresh,
+        lambda msg: print(msg, file=sys.stderr),
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
