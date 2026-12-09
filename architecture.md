@@ -150,7 +150,12 @@ challenge is what a client on a bad exit actually experiences. So:
   rotation attempts explore servers with no history until the known-good pool
   reaches `PROTEUS_MINT_POOL_TARGET`; exits promoted within
   `PROTEUS_MINT_REUSE_MIN_S` are set aside; the least recently promoted exit is
-  drawn first, preferring a /24 no sibling holds. `proteus-cf-report` prints
+  drawn first, preferring a /24 no sibling holds. A staging attempt that
+  ends in `no handshake in 20s` is not a verdict, so the ledger does not
+  record it. `rotate-slot.sh` adds the endpoint to a skip list instead, the
+  file `.no-handshake` in the health directory, and every slot's mints skip
+  it for `PROTEUS_NOHS_SKIP_S` seconds. The default is six hours, and 0 turns
+  the list off. `proteus-cf-report` prints
   pass rates, attainability, diversity and the agreement table used to
   calibrate the basket against an operator's own checks.
 - The ledger also decides when strictness would be self-defeating. A canary no

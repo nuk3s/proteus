@@ -17,6 +17,7 @@ cp "$ROOT/etc/proteus/bin/checklib.sh" "$ROOT/etc/proteus/bin/ledger.py" \
 cat > "$TMP/bin/proton-mint" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$FIX/mint.log"
+echo "${PROTEUS_PROTON_VERSION_CHECK_S:-unset}" >> "$FIX/mint.env"
 slot=""; out=""
 while [ $# -gt 0 ]; do case "$1" in
   --slot) slot=$2; shift 2;; --out-dir) out=$2; shift 2;; *) shift;; esac; done
@@ -42,7 +43,15 @@ cat > "$TMP/bin/ip" <<'EOF'
 [ "$1" = "netns" ] && [ "$2" = "exec" ] && { shift 3; exec "$@"; }
 exit 0
 EOF
-printf '#!/usr/bin/env bash\necho "peer $(date +%%s)"\n' > "$TMP/bin/wg"
+# wg: every endpoint completes a handshake, except those listed in fix/dead.eps.
+cat > "$TMP/bin/wg" <<'EOF'
+#!/usr/bin/env bash
+if grep -qxF "$(cat "$FIX/current.exit" 2>/dev/null)" "$FIX/dead.eps" 2>/dev/null; then
+  echo "peer 0"
+else
+  echo "peer $(date +%s)"
+fi
+EOF
 cat > "$TMP/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
@@ -353,6 +362,65 @@ assert_eq "$(grep -c 'MAX_ATTEMPTS="${MAX_ATTEMPTS:-8}"' "$ROOT/etc/proteus/bin/
     "MAX_ATTEMPTS defaults to 8"
 assert_eq "$(grep -c 'MAX_TOTAL_ATTEMPTS="${MAX_TOTAL_ATTEMPTS:-14}"' "$ROOT/etc/proteus/bin/rotate-slot.sh")" 1 \
     "MAX_TOTAL_ATTEMPTS defaults to 14"
+
+echo "an endpoint that gives no handshake is skipped by later mints"
+# A handshake failure is not a verdict, so it leaves no ledger record and the
+# draw returned the same dead server again and again (59 of 119 staging attempts
+# on 2026-12-03). The failure is noted in the health directory, which every
+# slot's rotation reads, and passed to the next mints.
+reset
+echo 10.0.0.9 > "$FIX/dead.eps"
+printf '10.0.0.9\n10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|discord.com=clean|youtube=clean\n' > "$FIX/probe.queue"
+run_rotation
+assert_eq "$RC" "0" "rotation succeeded on the second candidate"
+assert_eq "$(out_has 'no handshake in 20s')" y "the dead endpoint gave no handshake"
+assert_eq "$(sed -n 1p "$FIX/mint.log" | grep -c -- '--skip-endpoints' || true)" 0 "first mint has nothing to skip"
+assert_eq "$(sed -n 2p "$FIX/mint.log" | grep -c -- '--skip-endpoints 10.0.0.9' || true)" 1 "second mint skips the dead endpoint"
+assert_eq "$(grep -cE '^[0-9]+ 10\.0\.0\.9$' "$TMP/health/.no-handshake" || true)" 1 "the failure is noted once"
+assert_eq "$(ledger_count gate)" 1 "the handshake failure wrote no ledger record"
+
+echo "the skip list is shared, expires, and is pruned"
+reset
+now=$(date +%s)
+printf '%s 10.0.0.9\n%s 10.0.0.8\nnot a line\n%s 10.0.0.9\n' "$((now - 60))" "$((now - 30000))" "$((now - 30))" > "$TMP/health/.no-handshake"
+printf '10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|discord.com=clean|youtube=clean\n' > "$FIX/probe.queue"
+run_rotation
+assert_eq "$RC" "0" "rotation succeeded"
+assert_eq "$(sed -n 1p "$FIX/mint.log" | grep -cE -- '--skip-endpoints 10\.0\.0\.9$' || true)" 1 \
+  "a failure that another run noted is passed once, and the expired one is not passed"
+assert_eq "$(grep -c '10\.0\.0\.8' "$TMP/health/.no-handshake" || true)" 0 "the expired entry is pruned"
+assert_eq "$(grep -c 'not a line' "$TMP/health/.no-handshake" || true)" 0 "a malformed line is pruned"
+assert_eq "$(grep -c '10\.0\.0\.9' "$TMP/health/.no-handshake" || true)" 2 "entries inside the window are kept"
+
+echo "PROTEUS_NOHS_SKIP_S=0 turns the skip list off"
+reset
+echo 10.0.0.9 > "$FIX/dead.eps"
+printf '%s 10.0.0.7\n' "$(date +%s)" > "$TMP/health/.no-handshake"
+printf '10.0.0.9\n10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|discord.com=clean|youtube=clean\n' > "$FIX/probe.queue"
+run_rotation PROTEUS_NOHS_SKIP_S=0
+assert_eq "$RC" "0" "rotation succeeded"
+assert_eq "$(grep -c -- '--skip-endpoints' "$FIX/mint.log" || true)" 0 "no mint is told to skip anything"
+assert_eq "$(grep -c '10\.0\.0\.9' "$TMP/health/.no-handshake" || true)" 0 "no failure is noted"
+assert_eq "$(grep -c -- 'NOHS_SKIP_S="${PROTEUS_NOHS_SKIP_S:-21600}"' "$ROOT/etc/proteus/bin/rotate-slot.sh")" 1 \
+    "the skip window defaults to six hours"
+
+echo "the version-check interval in the operator's overlay reaches proton-mint"
+# proton-mint reads PROTEUS_PROTON_VERSION_CHECK_S from its environment, and
+# rotate-slot.sh sources the overlay without exporting it.
+reset
+printf '10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|discord.com=clean|youtube=clean\n' > "$FIX/probe.queue"
+run_rotation
+assert_eq "$(sed -n 1p "$FIX/mint.env")" unset "nothing is exported when the overlay does not set it"
+reset
+printf '10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|discord.com=clean|youtube=clean\n' > "$FIX/probe.queue"
+echo 'PROTEUS_PROTON_VERSION_CHECK_S=0' > "$TMP/local.env"
+run_rotation PROTEUS_LOCAL_ENV="$TMP/local.env"
+assert_eq "$(sed -n 1p "$FIX/mint.env")" 0 "the overlay's value is exported to proton-mint"
 
 echo "the egress probe needs no resolver"
 # A staging namespace resolves through the tunnel it is testing, and some exits

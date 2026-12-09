@@ -189,21 +189,35 @@ Symptom of expired token: rotation logs "auth failed / 401 from /auth/v4". Run `
 
 ## Retired Proton app version (HTTP 422 / 5003)
 
-Every Proton API call carries the version header of the official Proton VPN Linux app. Proton rejects a retired version with `[HTTP/422, 5003] This version of the app is no longer supported`. proton-mint handles the error by itself. The mint fetches `versions.yml` from the official app's repository through a live slot, writes the newer version to `/etc/proteus/state/proton-app-version` and retries once. A run that starts from the retired 4.18.8 logs two lines:
+Every Proton API call carries a version header. The official Proton VPN Linux app puts the version of its API library, `python-proton-vpn-api-core`, in that header, and proteus sends the same number. The number is not the version of that app itself (`proton-vpn-gtk-app`). On 2026-12-08 the app was at 4.21.0 and the library at 6.3.0, and Proton rejected 5.1.0 and accepted 5.1.2.
+
+Proton rejects a retired version with `[HTTP/422, 5003] This version of the app is no longer supported`. proton-mint handles the error by itself. The mint fetches `versions.yml` from the library's repository through a live slot, writes the newer version to `/etc/proteus/state/proton-app-version`, and retries once. A run that starts from a retired version (5.1.0 in this example) logs two lines:
 
 ```
-app version 4.18.8 retired by Proton ([HTTP/422, 5003] ...); checking versions.yml
-app version 4.18.8 -> 4.19.1 (versions.yml, ok); retrying
+app version 5.1.0 retired by Proton ([HTTP/422, 5003] ...); checking versions.yml
+app version 5.1.0 -> 6.3.0 (versions.yml, ok); retrying
 ```
 
 During a mint, proton-mint exits 5 when the fetch fails or `versions.yml` lists no newer version, and the message names the reason. Check and refresh by hand:
 
 ```bash
 sudo /etc/proteus/bin/proton-mint --refresh-app-version
-# app version 4.19.1: versions.yml lists 4.19.1, not newer than 4.19.1
+# app version 6.3.0: versions.yml lists 6.3.0, not newer than 6.3.0
 ```
 
 `--refresh-app-version` exits 0 when the cache is current or updated, and 5 when `versions.yml` cannot be fetched or read. proton-mint ignores a cached version that is not newer than the version pinned in `app_version.py`. To try one version for one run: `sudo PROTEUS_PROTON_APP_VERSION=X.Y.Z /etc/proteus/bin/proton-mint --list`. proton-bootstrap sends the same version. On a 5003, proton-bootstrap stops; run `proton-mint --refresh-app-version`, then `proton-bootstrap` again.
+
+A retired version can also end the login without any 5003 in the log. When the access token expires, the Proton library asks `/auth/refresh` for a new one. Proton answers a retired version there with HTTP 422, and the library deletes the stored session on any 422 from that endpoint. The rotation log then shows `401 Invalid access token` once and `not logged in` on every later attempt. Refresh the version first, then run `proton-bootstrap`.
+
+Because the login can be lost before any call answers 5003, a mint also reads `versions.yml` at most once a day and moves to a newer version as soon as the library publishes one. The log line has the form `app version 6.3.0 -> X.Y.Z (daily check of versions.yml, ok)`. The time of the last check is the modification time of `/etc/proteus/state/proton-app-version.checked`, which is written before the fetch, so a fetch that fails is tried again a day later. `PROTEUS_PROTON_VERSION_CHECK_S` in `/etc/proteus/proteus-local.env` sets the interval in seconds, and 0 turns the check off. A `PROTEUS_PROTON_APP_VERSION` override on proton-mint's own command line also turns the check off for that run.
+
+To test a version without logging in, ask the login endpoint about a made-up user. Proton answers `"Code":1000` to an accepted version and `"Code":5003` to a retired one (observed on 2026-12-09 with 6.3.0 and 5.1.0):
+
+```bash
+sudo curl -s -X POST https://vpn-api.proton.me/auth/v4/info \
+    -H 'x-pm-appversion: linux-vpn@6.3.0' -H 'Content-Type: application/json' \
+    -d '{"Username":"no-such-user"}' | grep -o '"Code":[0-9]*'
+```
 
 ## Add or replace a slot
 
@@ -422,7 +436,7 @@ Expect ≥80% of runs under 200ms TCP connect. If most are >2s, check `proteus-s
 Typical causes in order of likelihood:
 
 1. `@wg_peers` got flushed by an `nft -f` without a follow-up `repopulate-wg-peers.sh`. Run it.
-2. All five slots failed rotation in the same window. Check `journalctl -u 'proteus-rotate-slot@*'`. A failed rotation leaves the incumbent exit in place, so the old slots stay up. An auth error (401) needs `proton-bootstrap`; a 5003 that proton-mint could not resolve needs a newer app version (see "Retired Proton app version (HTTP 422 / 5003)"); Proton API 5xx errors pass with time. Every attempt ending in `no handshake in 20s` points to a full `@wg_peers`.
+2. All five slots failed rotation in the same window. Check `journalctl -u 'proteus-rotate-slot@*'`. A failed rotation leaves the incumbent exit in place, so the old slots stay up. An auth error (401) needs `proton-bootstrap`; a 5003 that proton-mint could not resolve needs a newer app version (see "Retired Proton app version (HTTP 422 / 5003)"); Proton API 5xx errors pass with time. Every attempt ending in `no handshake in 20s` points to a full `@wg_peers`. Rotation lists each such endpoint in `/run/proteus-slot-health/.no-handshake` and skips it for six hours. After a failure on the gateway's side, delete that file, and the endpoints become eligible again at once.
 3. Dispatcher crashed. `sudo systemctl status proteus-dispatcher`. `bypass` on the NFQUEUE rule means that with no dispatcher listening, a new flow's first packet goes on unmarked, and chain forward drops it at `unmarked-client-egress` (that rule's counter climbs while the dispatcher is down) — this is the safe behavior, not a bug.
 4. UniFi IPS rule dropping SSH / client traffic from upstream. Toggle it off at the controller to confirm. The VM is not at fault — don't blame the kill-switch without evidence of output-chain drops.
 

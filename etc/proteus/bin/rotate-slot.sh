@@ -75,6 +75,9 @@ LOG_TAG="rotate-${SLOT}"
 # reach this process.
 # shellcheck source=/dev/null
 [ -f "$LOCAL_ENV" ] && . "$LOCAL_ENV"
+# proton-mint reads PROTEUS_PROTON_VERSION_CHECK_S from its environment
+# (app_version.daily_check), and sourcing the file does not export it.
+[ -n "${PROTEUS_PROTON_VERSION_CHECK_S:-}" ] && export PROTEUS_PROTON_VERSION_CHECK_S
 
 # shellcheck source=/dev/null
 . "$BIN/history.sh"
@@ -84,6 +87,14 @@ LOG_TAG="rotate-${SLOT}"
 MINT_POOL_TARGET="${PROTEUS_MINT_POOL_TARGET:-20}"
 MINT_EXPLORE="${PROTEUS_MINT_EXPLORE:-0.5}"
 MINT_REUSE_MIN_S="${PROTEUS_MINT_REUSE_MIN_S:-604800}"
+# An endpoint that gives no handshake is skipped by later mints for this long.
+# A handshake failure is not a verdict about the exit, so it writes no ledger
+# record, and without this list the draw kept returning the same dead server:
+# on 2026-12-03 one endpoint took 59 of 119 staging attempts. The list lives
+# in the health directory, so every slot's rotation reads it, and a reboot
+# clears it. 0 turns the list off.
+NOHS_SKIP_S="${PROTEUS_NOHS_SKIP_S:-21600}"
+NOHS_FILE="$HEALTH_DIR/.no-handshake"
 
 # Streaming gate: reject an exit that can't sustain streaming-grade bandwidth so
 # every promoted slot is streaming-capable. 4K needs ~25 Mbps; surveyed exits do
@@ -193,6 +204,40 @@ ledger_gate() {
         --checks "$probe_checks" --standing "$probe_standing" --of "$probe_of"
 }
 
+# nohs_record <endpoint>: note that the endpoint gave no handshake just now.
+# The write is best effort, because a missing note only lets one more attempt
+# reach the same endpoint.
+nohs_record() {
+    (( NOHS_SKIP_S > 0 )) || return 0
+    printf '%s %s\n' "$(date +%s)" "$1" >> "$NOHS_FILE" 2>/dev/null || true
+}
+
+# Drop expired and malformed lines, so the file holds only failures inside the
+# skip window.
+nohs_prune() {
+    local tmp
+    (( NOHS_SKIP_S > 0 )) || return 0
+    [[ -s "$NOHS_FILE" ]] || return 0
+    tmp=$(mktemp "$NOHS_FILE.XXXXXX" 2>/dev/null) || return 0
+    if awk -v now="$(date +%s)" -v ttl="$NOHS_SKIP_S" \
+            '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9.]+$/ && NF == 2 && now - $1 < ttl' \
+            "$NOHS_FILE" > "$tmp" 2>/dev/null; then
+        chmod 0644 "$tmp" 2>/dev/null || true
+        mv -f "$tmp" "$NOHS_FILE" 2>/dev/null || rm -f "$tmp"
+    else
+        rm -f "$tmp"
+    fi
+}
+
+# Comma-separated endpoints that gave no handshake inside the window.
+nohs_endpoints() {
+    (( NOHS_SKIP_S > 0 )) || return 0
+    [[ -r "$NOHS_FILE" ]] || return 0
+    awk -v now="$(date +%s)" -v ttl="$NOHS_SKIP_S" \
+        '$1 ~ /^[0-9]+$/ && $2 ~ /^[0-9.]+$/ && NF == 2 && now - $1 < ttl && !seen[$2]++ {
+             printf "%s%s", sep, $2; sep = "," }' "$NOHS_FILE" 2>/dev/null || true
+}
+
 # Comma-separated WG endpoints held right now by this slot and its siblings.
 # Two slots on the same physical server share an exit IP (privacy regression)
 # and exit-side flow state (cold-SYN drops). This slot's own server is excluded
@@ -262,7 +307,7 @@ try_candidate() {
         fi
     done
     if (( handshake_ok == 0 )); then
-        log "no handshake in 20s"; cleanup_staging; return 10
+        log "no handshake in 20s"; nohs_record "$new_endpoint"; cleanup_staging; return 10
     fi
     # The URL is an IP literal on purpose: nothing in this probe needs a
     # resolver. A staging namespace resolves through the tunnel that was just
@@ -342,17 +387,20 @@ try_candidate() {
 good_conf=""; good_exit_ip=""; good_endpoint=""; good_tput=""; cand_tput=""
 verdict_attempts=0; total=0
 sibling_eps=$(own_and_sibling_endpoints)
+nohs_prune
 while (( verdict_attempts < MAX_ATTEMPTS && total < MAX_TOTAL_ATTEMPTS && SECONDS < ROTATION_DEADLINE_S )); do
     total=$((total + 1))
     log "attempt $total (verdict $((verdict_attempts + 1))/$MAX_ATTEMPTS)"
 
+    skip_eps=$(nohs_endpoints)
     if ! new_conf=$("$BIN"/proton-mint --slot "$SLOT" --out-dir "$AUTO_DIR" \
             --ledger "$LEDGER_FILE" --attempt $((verdict_attempts + 1)) \
             --pool-target "$MINT_POOL_TARGET" --explore "$MINT_EXPLORE" \
             --reuse-min-s "$MINT_REUSE_MIN_S" \
             --quarantine-min-exits "$CF_QUARANTINE_MIN_EXITS" \
             --canaries-file "$CANARIES_FILE" --cf-tier "$CF_TIER" \
-            ${sibling_eps:+--exclude-endpoints "$sibling_eps"}); then
+            ${sibling_eps:+--exclude-endpoints "$sibling_eps"} \
+            ${skip_eps:+--skip-endpoints "$skip_eps"}); then
         log "attempt $total: mint failed"
         sleep "$RETRY_SLEEP"; continue
     fi

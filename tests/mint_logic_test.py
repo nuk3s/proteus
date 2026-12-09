@@ -323,3 +323,40 @@ def test_cf_mint_inputs_empty_tier_is_mandatory():
 def test_cf_mint_inputs_any_other_tier_is_advisory():
     hosts, banned = mint_logic.cf_mint_inputs(_tier_records(), ["discord.com"], NOW, 2, "bogus")
     assert hosts == [] and banned == {"10.110"}
+
+
+# --- endpoints that gave no handshake ---------------------------------------
+# A handshake failure is not a verdict, so it leaves no ledger record and the
+# draw would return the same dead server again: on 2026-12-03 one endpoint
+# took 59 of 119 staging attempts. rotate-slot.sh passes the recent failures.
+
+def test_without_skipped_drops_the_listed_endpoints():
+    log = []
+    # Two logical servers share the entry IP 10.1.0.2.
+    c = [cand("10.1.0.1"), cand("10.1.0.2", "A"), cand("10.1.0.2", "B"), cand("10.1.0.3")]
+    out = mint_logic.without_skipped(c, ["10.1.0.2", "10.9.9.9"], log.append)
+    assert [p.entry_ip for _, p in out] == ["10.1.0.1", "10.1.0.3"]
+    assert any("skipping 2 candidate(s) on 1 endpoint(s)" in m for m in log)
+
+
+def test_without_skipped_is_silent_when_nothing_matches():
+    log = []
+    c = [cand("10.1.0.1")]
+    assert mint_logic.without_skipped(c, [], log.append) == c
+    assert mint_logic.without_skipped(c, ["10.9.9.9"], log.append) == c
+    assert log == []
+
+
+def test_without_skipped_keeps_every_candidate_when_the_list_would_empty_them():
+    log = []
+    c = [cand("10.1.0.1"), cand("10.1.0.2")]
+    out = mint_logic.without_skipped(c, ["10.1.0.1", "10.1.0.2"], log.append)
+    assert out == c
+    assert any("ignoring" in m for m in log)
+
+
+def test_proton_mint_applies_the_skip_list_to_the_candidates():
+    from pathlib import Path
+    src = (Path(__file__).resolve().parent.parent / "etc/proteus/bin/proton-mint").read_text()
+    assert '"--skip-endpoints"' in src
+    assert "mint_logic.without_skipped(" in src

@@ -1,16 +1,35 @@
 """The Proton app version that proton-mint and proton-bootstrap send.
 
-Every Proton API call carries an X-pm-appversion header. proteus sends the
-header of the official Proton VPN Linux app ("linux-vpn@X.Y.Z"), and Proton
-retires old app versions with HTTP 422 / error 5003 ("This version of the app
-is no longer supported"). A pinned version stopped every mint twice: 4.8.0 on
-2026-10-27 and 4.18.8 on 2026-11-19, the second time for about three days.
+Every Proton API call carries an X-pm-appversion header. proteus sends
+"linux-vpn@X.Y.Z", and Proton retires old versions with HTTP 422 / error 5003
+("This version of the app is no longer supported"). A pinned version stopped
+every mint twice: 4.8.0 on 2026-10-27 and 4.18.8 on 2026-11-19, the second
+time for about three days.
 
-The version now comes from a cache file, never older than PINNED. On a 5003,
-proton-mint reads the newest version from the official app's versions.yml,
-writes the cache and retries once (run_with_refresh). The gateway's firewall
-lets root in the main namespace reach only the Proton API over HTTPS, so
-the fetch runs inside a live slot's namespace, like the warmup probes.
+X.Y.Z is the version of Proton's API library, python-proton-vpn-api-core,
+because that is the number the official Linux app puts in the header. It is
+not the version of the app itself (proton-vpn-gtk-app). The two numbers were
+both 4.x until the library moved to 5.x and 6.x while the app stayed at 4.x.
+proteus followed the app's versions.yml until 2026-12-08. On that day Proton
+rejected 5.1.0 and accepted 5.1.2, so the newest app version (4.21.0) was
+rejected and no refresh could help.
+
+A retired version can also end the login. When the access token expires, the
+Proton library asks /auth/refresh for a new one, Proton answers a retired
+version with HTTP 422, and the library treats every 422 from that endpoint
+as "log in again" and deletes the stored session. The rotation log then
+shows "401 Invalid access token" followed by "not logged in", with no 5003.
+
+The version comes from a cache file, never older than PINNED. On a 5003,
+proton-mint reads the newest version from the library's versions.yml, writes
+the cache, and retries once (run_with_refresh). The gateway's firewall lets
+root in the main namespace reach only the Proton API over HTTPS, so the
+fetch runs inside a live slot's namespace, like the warmup probes.
+
+Because the login can be lost before any call answers 5003, a mint also
+reads versions.yml at most once a day (daily_check) and moves to a newer
+version as soon as the library publishes one. PROTEUS_PROTON_VERSION_CHECK_S
+sets the interval in seconds, and 0 turns the check off.
 
 PROTEUS_PROTON_APP_VERSION overrides the starting version, for a test or an
 emergency.
@@ -21,12 +40,15 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 
-PINNED = "4.19.1"
+PINNED = "6.3.0"
 CACHE_PATH = "/etc/proteus/state/proton-app-version"
 STATE_DIR = "/etc/proteus/state"
 VERSIONS_URL = ("https://raw.githubusercontent.com/ProtonVPN/"
-                "proton-vpn-gtk-app/stable/versions.yml")
+                "python-proton-vpn-api-core/stable/versions.yml")
+CHECK_STAMP_PATH = "/etc/proteus/state/proton-app-version.checked"
+CHECK_INTERVAL_S = 86400
 RETIRED_CODE = 5003
 EXIT_RETIRED = 5
 FETCH_MAX_SLOTS = 2
@@ -178,6 +200,59 @@ def refresh(current: str, fetch=fetch_via_slots, cache_path: str = CACHE_PATH):
     current, else (None, reason). See refresh_status."""
     status, version, reason = refresh_status(current, fetch, cache_path)
     return (version, reason) if status == "updated" else (None, reason)
+
+
+def check_interval(env=None) -> int:
+    """Return the seconds between two version checks. The value is
+    PROTEUS_PROTON_VERSION_CHECK_S when it holds a whole number, and one day
+    otherwise. Zero turns the check off."""
+    env = os.environ if env is None else env
+    raw = str(env.get("PROTEUS_PROTON_VERSION_CHECK_S", "")).strip()
+    return int(raw) if raw.isdigit() else CHECK_INTERVAL_S
+
+
+def _check_due(stamp_path: str, now: float, interval_s: int) -> bool:
+    try:
+        return now - os.stat(stamp_path).st_mtime >= interval_s
+    except OSError:
+        return True
+
+
+def _write_stamp(stamp_path: str, now: float) -> bool:
+    try:
+        with open(stamp_path, "a", encoding="utf-8"):
+            pass
+        os.utime(stamp_path, (now, now))
+    except OSError:
+        return False
+    return True
+
+
+def daily_check(current: str, log, *, now=None, stamp_path: str = CHECK_STAMP_PATH,
+                refresh_status_fn=None, env=None) -> str:
+    """Return the version a mint should send, which is current or the newer
+    version that versions.yml lists. The file is read at most once per interval, and the
+    stamp is written before the fetch, so a fetch that fails is not repeated
+    on each of a rotation's mints. Without a writable stamp the check does
+    not run. An operator override (PROTEUS_PROTON_APP_VERSION) turns the
+    check off, and so does an interval of 0."""
+    env = os.environ if env is None else env
+    interval_s = check_interval(env)
+    if interval_s <= 0 or parse(env.get("PROTEUS_PROTON_APP_VERSION", "")) is not None:
+        return current
+    now = time.time() if now is None else now
+    if not _check_due(stamp_path, now, interval_s):
+        return current
+    if not _write_stamp(stamp_path, now):
+        log(f"app version daily check skipped: cannot write {stamp_path}")
+        return current
+    status, version, reason = (refresh_status_fn or refresh_status)(current)
+    if status == "updated":
+        log(f"app version {current} -> {version} (daily check of versions.yml, {reason})")
+        return version
+    if status == "failed":
+        log(f"app version daily check failed, keeping {current}: {reason}")
+    return current
 
 
 def run_with_refresh(run_once, version: str, refresh_fn, log) -> int:

@@ -4,9 +4,12 @@ proton-bootstrap send.
 Proton's API rejects a retired app version with HTTP 422 / 5003. A pinned
 version stopped every mint twice (4.8.0 on 2026-10-27, 4.18.8 on
 2026-11-19). app_version.py keeps the version in a cache file, and on a 5003
-reads the newest version from the official app's versions.yml (fetched
-through a live slot, since the gateway's firewall lets root reach only the
-Proton API over HTTPS) and retries once.
+reads the newest version from the versions.yml of Proton's API library
+(fetched through a live slot, since the gateway's firewall lets root reach
+only the Proton API over HTTPS) and retries once. The header carries the
+library's version and not the version of the app itself
+(proton-vpn-gtk-app). Following the app's versions.yml left the gateway on
+4.21.0 on 2026-12-08, when Proton rejected 5.1.0 and accepted 5.1.2.
 """
 import os
 import re
@@ -89,6 +92,18 @@ def test_latest_in_versions_yml_skips_malformed_entries():
     assert av.latest_in_versions_yml(text) == "4.19.0"
     assert av.latest_in_versions_yml("<html>rate limited</html>") is None
     assert av.latest_in_versions_yml("") is None
+
+
+# --- the version source ---------------------------------------------------
+
+def test_the_version_comes_from_the_api_library_not_the_gtk_app():
+    assert "/ProtonVPN/python-proton-vpn-api-core/stable/versions.yml" in av.VERSIONS_URL
+    assert "gtk-app" not in av.VERSIONS_URL
+
+
+def test_the_pinned_version_is_above_the_floor_seen_on_2026_12_08():
+    # Proton answered 5003 to 5.1.0 and accepted 5.1.2 on that day.
+    assert av.newer(av.PINNED, "5.1.1")
 
 
 # --- cache and the effective version -------------------------------------
@@ -295,6 +310,94 @@ def test_run_with_refresh_passes_other_results_through():
     rc = av.run_with_refresh(lambda v: 2, "4.19.1",
                              lambda cur: pytest.fail("no refresh without a 5003"), lambda m: None)
     assert rc == 2
+
+
+# --- the daily check -------------------------------------------------------
+# A retired version can delete the login before any call answers 5003 (the
+# Proton library clears the session on a 422 from /auth/refresh), so a mint
+# also reads versions.yml once a day and moves to a newer version early.
+
+def _status(status, version, reason="ok"):
+    return lambda current: (status, version, reason)
+
+
+def test_daily_check_runs_when_no_stamp_exists_and_takes_the_newer_version(tmp_path):
+    stamp, log = tmp_path / "checked", []
+    v = av.daily_check("6.3.0", log.append, now=1000, stamp_path=str(stamp),
+                       refresh_status_fn=_status("updated", "6.4.0"), env={})
+    assert v == "6.4.0"
+    assert stamp.exists()
+    assert any("6.3.0 -> 6.4.0" in m and "daily check" in m for m in log)
+
+
+def test_daily_check_is_skipped_inside_the_interval(tmp_path):
+    stamp = tmp_path / "checked"
+    stamp.write_text("")
+    os.utime(stamp, (1000, 1000))
+    v = av.daily_check("6.3.0", lambda m: None, now=1000 + 86399, stamp_path=str(stamp),
+                       refresh_status_fn=lambda cur: pytest.fail("checked too early"), env={})
+    assert v == "6.3.0"
+
+
+def test_daily_check_runs_again_after_the_interval(tmp_path):
+    stamp, calls = tmp_path / "checked", []
+    stamp.write_text("")
+    os.utime(stamp, (1000, 1000))
+
+    def status(current):
+        calls.append(current)
+        return "current", "6.3.0", "versions.yml lists 6.3.0, not newer than 6.3.0"
+
+    v = av.daily_check("6.3.0", lambda m: None, now=1000 + 86400, stamp_path=str(stamp),
+                       refresh_status_fn=status, env={})
+    assert (v, calls) == ("6.3.0", ["6.3.0"])
+    assert int(stamp.stat().st_mtime) == 1000 + 86400
+
+
+def test_daily_check_keeps_the_version_and_waits_a_day_when_the_fetch_fails(tmp_path):
+    # The stamp is written before the fetch: a rotation mints up to 14 times,
+    # and each failed fetch can take 30 seconds.
+    stamp, log = tmp_path / "checked", []
+    v = av.daily_check("6.3.0", log.append, now=5000, stamp_path=str(stamp),
+                       refresh_status_fn=_status("failed", None, "curl exit 6 in ns-proton-1"),
+                       env={})
+    assert v == "6.3.0"
+    assert int(stamp.stat().st_mtime) == 5000
+    assert any("curl exit 6" in m for m in log)
+
+
+def test_daily_check_is_skipped_when_the_stamp_cannot_be_written(tmp_path):
+    stamp = tmp_path / "no-such-dir" / "checked"
+    v = av.daily_check("6.3.0", lambda m: None, now=5000, stamp_path=str(stamp),
+                       refresh_status_fn=lambda cur: pytest.fail("checked without a stamp"),
+                       env={})
+    assert v == "6.3.0"
+
+
+def test_daily_check_is_off_with_an_override_or_a_zero_interval(tmp_path):
+    stamp = tmp_path / "checked"
+    never = lambda cur: pytest.fail("checked while off")
+    assert av.daily_check("6.3.0", lambda m: None, now=5000, stamp_path=str(stamp),
+                          refresh_status_fn=never,
+                          env={"PROTEUS_PROTON_APP_VERSION": "6.3.0"}) == "6.3.0"
+    assert av.daily_check("6.3.0", lambda m: None, now=5000, stamp_path=str(stamp),
+                          refresh_status_fn=never,
+                          env={"PROTEUS_PROTON_VERSION_CHECK_S": "0"}) == "6.3.0"
+    assert not stamp.exists()
+
+
+def test_check_interval_reads_the_env_and_falls_back_to_a_day():
+    assert av.check_interval({}) == 86400
+    assert av.check_interval({"PROTEUS_PROTON_VERSION_CHECK_S": "3600"}) == 3600
+    assert av.check_interval({"PROTEUS_PROTON_VERSION_CHECK_S": "junk"}) == 86400
+    assert av.check_interval({"PROTEUS_PROTON_VERSION_CHECK_S": "-5"}) == 86400
+
+
+def test_proton_mint_runs_the_daily_check_before_a_mint_only():
+    src = (BIN / "proton-mint").read_text()
+    assert "app_version.daily_check(" in src
+    # --list and --refresh-app-version must not trigger it.
+    assert re.search(r"if args\.slot and not args\.list:\n\s+version = app_version\.daily_check\(", src)
 
 
 # --- the two scripts use the module --------------------------------------

@@ -248,6 +248,9 @@ async def run(args: argparse.Namespace, version: str) -> int:
     pick = None
     cands = mint_logic.candidate_servers(sl.logicals, args.country, args.streaming, user_tier,
                                          ServerFeatureEnum.STREAMING)
+    cands = mint_logic.without_skipped(
+        cands, [e for e in args.skip_endpoints.split(",") if e],
+        lambda m: print(m, file=sys.stderr))
     use_legacy = True
     if args.ledger:
         try:
@@ -385,6 +388,8 @@ def main() -> int:
                         "verdicts, their 1005s included, stay out of the draw")
     p.add_argument("--exclude-endpoints", default="",
                    help="comma-separated entry IPs held by this slot and its siblings")
+    p.add_argument("--skip-endpoints", default="",
+                   help="comma-separated entry IPs that gave no handshake recently")
     p.add_argument("--attempt", type=int, default=1, help="verdict-attempt number (odd attempts explore)")
     p.add_argument("--pool-target", type=int, default=20)
     p.add_argument("--explore", type=float, default=0.5)
@@ -412,13 +417,21 @@ def main() -> int:
     if action != "valid":
         print(f"serverlist cache: {action}", file=sys.stderr)
 
+    def log(msg):
+        print(msg, file=sys.stderr)
+
+    # A retired version can delete the login before any call answers 5003, so
+    # a mint also checks versions.yml once a day; see app_version.daily_check.
+    version = app_version.effective()
+    if args.slot and not args.list:
+        version = app_version.daily_check(version, log)
     # A 5003 (retired app version) refreshes the version from versions.yml and
     # retries once with a new session; see app_version.py.
     return app_version.run_with_refresh(
         lambda version: asyncio.run(run(args, version)),
-        app_version.effective(),
+        version,
         app_version.refresh,
-        lambda msg: print(msg, file=sys.stderr),
+        log,
     )
 
 
