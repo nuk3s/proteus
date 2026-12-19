@@ -101,10 +101,12 @@ challenge is what a client on a bad exit actually experiences. So:
   keeps flagged slots eligible, and a live check never rotates on a canary.
   Set it in the UI or in `proteus-local.env`: `rotate-slot.sh` and
   `reputation-probe.sh` do not read `proteus.env`.
-- `slot-warmup.sh` re-runs the canaries and the mandatory custom checks on
-  promoted slots (one slot every 20 passes, offset from the streaming check) and
-  rotates a slot after two consecutive failures of one check, behind a shared
-  per-slot cooldown. A custom check that answers 5xx does not change its
+- `slot-warmup.sh` re-runs the canaries and every custom check on
+  promoted slots (one slot every 20 passes, offset from the streaming check).
+  It rotates a slot after two consecutive failures of a canary or a mandatory
+  check, or after two Cloudflare blocks in a row on any check (the cf ok rule
+  below), behind a shared per-slot cooldown. Any other failure of an advisory
+  check is only recorded. A custom check that answers 5xx does not change its
   streak. A custom check that errors (wrong status, missing body, no answer) on
   most live slots, and on two at least, is a site problem. The live check does
   not rotate for it. A block is a verdict on the exit and still rotates. A
@@ -139,6 +141,49 @@ challenge is what a client on a bad exit actually experiences. So:
   rule failed every candidate. A hard block (an `error code: 1NNN` body, a
   bot-gate, a non-Cloudflare 403 or 429, a challenge page body) or a missing
   body still fails. Canaries and the built-in checks keep the challenge rule.
+- The cf ok rule also covers the operator's custom checks, in either tier. A
+  Cloudflare error page on a custom check (`block-1NNN`, or `block-1xxx` for a
+  block page with no code) means that the site refused the exit outright. While
+  cf ok is required, the gate fails such a candidate, and the live check flags
+  the tunnel at once and rotates it after a second block in a row, as it does
+  for a canary. The live check stores the block streak under the key
+  `cf:custom:<host>`, beside the canary streaks (`cf:<host>`), so the canary
+  rules apply to it: while `PROTEUS_CF_TIER` is `advisory`, each run clears it,
+  and it counts toward the `PROTEUS_LIVECHECK_FAILS` cap on quick checks. The
+  live check records such a rotation with the trigger `cf-block`. The canary
+  basket's attainability rule, which pauses canary rotations when too few exits
+  pass the canaries (described in a later item), does not apply to it, but the
+  check's own attainability rule, described below, does. A managed challenge, a
+  plain 403 from a site that is not on Cloudflare, an error, and a 5xx keep
+  their usual meaning, and beyond this rule an advisory check is only recorded.
+  When a check's site has blocked 8 or more distinct exits through Cloudflare
+  in 24 h and let none through, the blocks reflect the site's own policy rather
+  than the exits, so the rule quarantines the check
+  (`ledger.py quarantined --check`), as it does a canary: the check still runs
+  under its own tier, but its blocks no longer flag the tunnel or fail a
+  candidate under this rule. When fewer exits than live slots got past the
+  check's site without a block in 24 h, a live rotation on its block is held
+  (`ledger.py attainable --check`), as a canary's is, and the flag stays. The
+  rule is judged once per host in each live run, so two checks on one site
+  count one failure. When a run gets no usable answer from a check's site (a
+  lost socket or a 5xx on every check of that host), that run cannot clear a
+  flag the check raised. If the current flag names that host, the run counts
+  the host as unreachable, as it does an unreachable canary, so the host's
+  streak grows toward the cap on quick checks, but an unreachable result never
+  starts a rotation. Otherwise the streak is left alone. A lost socket is recorded as
+  `transport`, at the gate as well as live, because the quarantine counts every
+  `error` as an exit that the site let through, so one dropped connection
+  recorded as `error` could lift a quarantine. A mandatory check still fails
+  the exit on its own terms. The rule was added on 2026-12-12, after an
+  advisory check answered 1005 on an exit that had been promoted. Error 1005
+  means that the site has banned every address in the exit's autonomous system
+  (ASN), the block of networks that one provider announces. In the week
+  before, an advisory check had answered 1005 on 34 of 64 promoted exits. Each
+  of those exits counted as a pass, so the /24 of its entry address (the Proton
+  server address that the tunnel connects to) was exempt from the mint's 1005
+  range rule. That rule makes `proton-mint` draw a server last when its entry
+  /16 produced a Cloudflare 1005 in the past seven days, unless the server's
+  own entry /24 has already produced a passing exit.
 - The tunnel card shows the slot's live egress IP. Proton's exit NAT address
   can change after promotion, so the mint-time `EXIT_IP` goes stale. Each
   warmup pass measures one slot, the one measured longest ago, through
@@ -151,12 +196,12 @@ challenge is what a client on a bad exit actually experiences. So:
   reaches `PROTEUS_MINT_POOL_TARGET`; exits promoted within
   `PROTEUS_MINT_REUSE_MIN_S` are set aside; the least recently promoted exit is
   drawn first, preferring a /24 no sibling holds. A staging attempt that
-  ends in `no handshake in 20s` is not a verdict, so the ledger does not
-  record it. `rotate-slot.sh` adds the endpoint to a skip list instead, the
-  file `.no-handshake` in the health directory, and every slot's mints skip
-  it for `PROTEUS_NOHS_SKIP_S` seconds. The default is six hours, and 0 turns
-  the list off. `proteus-cf-report` prints
-  pass rates, attainability, diversity and the agreement table used to
+  ends in `no handshake in 20s` or `egress probe failed` is not a verdict, so
+  the ledger does not record it. `rotate-slot.sh` adds the endpoint to a skip
+  list instead, the file `.no-handshake` in the health directory, and every
+  slot's mints skip it for `PROTEUS_NOHS_SKIP_S` seconds. The default is six hours, and 0 turns
+  the list off. From the ledger, `proteus-cf-report` prints
+  pass rates, attainability, diversity, and the agreement table used to
   calibrate the basket against an operator's own checks.
 - The ledger also decides when strictness would be self-defeating. A canary no
   exit passes across 8 distinct exits is quarantined (probed, not counted). When
@@ -168,6 +213,23 @@ challenge is what a client on a bad exit actually experiences. So:
   starts the next attempt. A promotion writes the verdict its gate observed:
   flagged when a canary challenged or blocked it (possible only in advisory),
   cf ok when every active canary was clean, unchecked when one was unreachable.
+- In a staging attempt, between the handshake and the egress probe,
+  `rotate-slot.sh` runs `proton-agent`, a proteus command that presents the
+  slot's VPN certificate to Proton's local agent (a TLS service at
+  `10.2.0.1:65432` that every Proton server runs inside the tunnel) and reads
+  the session state. The agent answers "jailed" or "hard-jailed" when the
+  server has accepted the handshake but will forward no traffic, for example
+  when one of Proton's Ultra servers (a server class for the Visionary and
+  Family plans) receives a certificate that lacks the account's `vpn-ultra`
+  group. Such an answer puts the endpoint on the `.no-handshake` skip list
+  described above. `rotate-slot.sh` presents the certificate again after a
+  promotion, `rotate-dns.sh` presents it after it moves the DNS tunnel
+  (`dns-6`) to a new server, and `slot-warmup.sh` presents it for tunnels with
+  no recorded answer (after a boot), for slots that start failing, and for one
+  tunnel every five passes. Once a day, `proton-mint` saves every slot's
+  certificate and renews any that lacks one of the account's groups or expires
+  within 30 days (`cert_logic.py`; see operations.md, "Proton certificates and
+  the local agent").
 - `rotate-slot.sh` now counts only verdict failures against `MAX_ATTEMPTS`;
   mint errors, endpoint collisions and staging or egress transients no longer
   burn an attempt (the loop is bounded at 14 iterations regardless). With

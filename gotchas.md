@@ -486,12 +486,67 @@ ONCE (Proton 409s a re-registered key: "ClientPublicKey fingerprint conflict"),
 and the keyfile is written only on a successful POST so its presence means
 "registered". Rotation reuses the key and changes only the server. Persistent
 keys coexist, each counts as one concurrent connection against the account cap,
-and work on any server with no re-POST. Certs are minted for 365 days; refresh
-by regenerating the key (`proton-mint --slot X --force-new-key`) since an
-existing key can't be re-certified.
+and work on any server with no re-POST. Certs are minted for 365 days.
+Registering the same key a second time gets the 409, but renewing it does not.
+A renewal, which is the request that the "Extend" button on
+account.protonvpn.com sends, repeats the registration body with `"Renew": true`
+added, and Proton re-issues the certificate for the same key. The daily
+certificate check in `proton-mint` renews 30 days before expiry (see
+"Certificate groups are fixed at issue" below). A renewal keeps the
+certificate's features, so `--force-new-key` is meant for a key that is revoked
+or lost, or for a change to the NetShield level.
 
 **Gotchas:** (1) persistent device entries are prunable ONLY via
 account.protonvpn.com (DELETE needs full web-login scope) — don't churn a new
 key per rotation or the dashboard fills with dead devices. (2) `--force-new-key`
 leaves the old device behind until its cert expires. (3) Inventory with
 `proton-mint --list`.
+
+## Certificate groups are fixed at issue (Ultra servers)
+
+A Proton WireGuard certificate records the account's groups when it is issued,
+as an X.509 extension (OID 1.3.6.1.4.1.56809.1.0.0.2), and keeps them until it
+is renewed. On the gateway where proteus was developed, the six certificates
+(one for each tunnel) issued on 2026-08-06 listed `vpn-paid` but not
+`vpn-ultra`. The account later gained the `vpn-ultra` group, which Proton's
+Ultra servers require. Ultra servers are a server class for Proton's Visionary
+and Family plans, with names such as `US-CA-ULTRA#70`. Proton's server list
+marks them with feature bit 64, which Proton's Linux client library does not
+name and older Proton clients called "Partner".
+
+From then on, every Ultra server kept that gateway's sessions "hard-jailed",
+which means that the server completed the WireGuard handshake but forwarded no
+traffic. The server's local agent, a TLS service that every Proton server runs
+inside the tunnel at `10.2.0.1:65432`, gave the reason as code 86151, "Not
+allowed to log on this server". Because the handshake succeeded, the only
+symptom was a TLS EOF (the connection closed during the TLS handshake) in the
+egress probe, the HTTPS request that rotation sends through a staged tunnel
+before it promotes that tunnel. A failed egress probe is not treated as a
+verdict on the exit, so it left no record in the exit ledger (the history of
+results that `proton-mint` uses to choose servers), and at the time it did not
+put the endpoint on the six-hour skip list either. The Ultra servers therefore
+stayed among the never-tried servers that `proton-mint` ranks first, so
+`proton-mint` picked them again and again. Server load did not cause the
+repeats, because `proton-mint` uses load only to filter out busy servers and
+never to rank them.
+
+Two things are needed, and neither is enough alone. The certificates had to be
+renewed so they carry the group, and the renewed certificate had to be
+presented to the server's local agent, which proteus does with its own client
+program, `proton-agent`. With plain WireGuard and no presentation, an Ultra
+server keeps the session jailed even after the certificate has been renewed.
+In a test on 2026-12-19, one presentation was enough: after the agent
+connection closed, 8 of 8 requests over 33 s on three Ultra servers succeeded.
+Whether a session survives many WireGuard re-keys without another presentation
+was not tested, so proteus presents the certificate whenever a session may be
+new or lost. `rotate-slot.sh` presents it in staging and again after a
+promotion, `rotate-dns.sh` presents it after it moves the DNS tunnel, dns-6, to
+a new server, and `slot-warmup.sh` presents it for every tunnel with no
+recorded agent answer (all of them after a boot), for every slot that starts
+failing, and for each tunnel in turn about every five minutes.
+
+To see the groups in each slot's certificate, run
+`sudo /etc/proteus/bin/proton-mint --sync-certs`, which logs them for every
+slot. The command also renews any certificate that lacks one of the account's
+groups or expires within 30 days. The runbook is in operations.md, "Proton
+certificates and the local agent".

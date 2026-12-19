@@ -69,10 +69,10 @@ def candidate_servers(logicals, country: str, require_streaming: bool, user_tier
 
 
 def without_skipped(candidates, skip_entries, log=None) -> list:
-    """candidates minus those whose entry IP gave no handshake recently.
-    A handshake failure is not a verdict about the exit, so it leaves no
-    ledger record, and nothing else stops the draw from returning the same
-    dead server on every attempt. rotate-slot.sh keeps the list and passes
+    """candidates minus those whose entry IP gave no working tunnel recently:
+    no handshake, or a handshake that carried no traffic. Neither failure is
+    a verdict about the exit, so neither leaves a ledger record, and nothing
+    else stops the draw from returning the same dead server on every attempt. rotate-slot.sh keeps the list and passes
     it in. When the list would remove every candidate it is ignored, because
     a failure that broad is more likely on the gateway's side."""
     log = log or (lambda m: None)
@@ -82,12 +82,12 @@ def without_skipped(candidates, skip_entries, log=None) -> list:
     if not dropped:
         return candidates
     if not kept:
-        log("mint: every candidate gave no handshake recently; ignoring the skip list")
+        log("mint: every candidate gave no working tunnel recently; ignoring the skip list")
         return candidates
     # Several logical servers can share one entry IP, so the two counts differ.
     endpoints = len({c[1].entry_ip for c in candidates} & skip)
     log(f"mint: skipping {dropped} candidate(s) on {endpoints} endpoint(s) "
-        "that gave no handshake recently")
+        "that gave no working tunnel recently")
     return kept
 
 

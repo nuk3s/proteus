@@ -530,6 +530,9 @@ function renderChecks(root){
   cc.append(cadd,csave,cmsg);g.append(cc);
   // custom (editable)
   g.append(el("div","subh","Your checks"));
+  g.append(el("div","kh","With \u201cRequire cf ok\u201d at mandatory, a Cloudflare block page (error 1xxx) on any check in "+
+    "this list flags the exit as a failed canary does, even when the check is advisory. An advisory check whose site "+
+    "blocks every exit that way is set aside. Other answers on an advisory check are only recorded."));
   const list=el("div","clist");
   (c.custom||[]).forEach(x=>addCheckRow(list,x.url,x.tier,x.body));
   g.append(list);

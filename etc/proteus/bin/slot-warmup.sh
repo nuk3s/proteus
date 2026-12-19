@@ -21,6 +21,19 @@ HEALTH_DIR=/run/proteus-slot-health
 # UI-set overrides survive installer re-runs
 [ -f /etc/proteus/proteus-local.env ] && . /etc/proteus/proteus-local.env
 DNS_NS="ns-${PROTEUS_DNS_INSTANCE:-dns-6}"
+# Tunnels present their certificate to Proton's local agent again from here;
+# see agent_check. Rotation presents it in staging and after a promotion, and
+# rotate-dns.sh after a dns-6 swap, but a boot, a unit restart, a server
+# restart, or a lost session would otherwise leave an Ultra server holding the
+# tunnel in a jail. So a pass checks every tunnel that has no recorded answer
+# (all of them after a boot, when /run is empty), every slot whose fail streak
+# has reached DEGRADED_AFTER (before ROT_THRESHOLD rotates it away), and one
+# more tunnel every AGENT_EVERY_N_PASSES passes in turn, so each about every
+# five minutes at the defaults. A slot that is rotating is left alone.
+# 0 turns the agent checks off.
+AGENT_EVERY_N_PASSES="${PROTEUS_AGENT_EVERY_N_PASSES:-5}"
+[[ "$AGENT_EVERY_N_PASSES" =~ ^[0-9]+$ ]] || AGENT_EVERY_N_PASSES=5
+AGENT_BIN="${PROTEUS_BIN:-/etc/proteus/bin}/proton-agent"
 # The slot probe is DNS-free: the netns resolvers are reached through the very
 # tunnel being probed, so a resolver rate-limiting that slot's exit IP (seen
 # live 2026-07 with the public resolvers the netns files still point at: Quad9
@@ -95,11 +108,12 @@ PLAYABILITY_FAILS_BEFORE_ROTATE="${PROTEUS_PLAYABILITY_FAILS:-2}"
 # quick succession.
 PLAYABILITY_ROT_COOLDOWN="${PROTEUS_PLAYABILITY_ROT_COOLDOWN:-3600}"
 
-# --- live checks: Cloudflare canaries + mandatory custom checks ----------------
+# --- live checks: Cloudflare canaries + custom checks --------------------------
 # The playability watch, generalised. The candidate gate's Cloudflare canaries
-# and the operator's mandatory custom checks are re-run on promoted slots, one
+# and all of the operator's custom checks are re-run on promoted slots, one
 # slot per LIVECHECK_EVERY_N_PASSES round-robin, and a slot that keeps failing
-# one of them is rotated out. "cf ok" is required by default
+# a canary or a mandatory check, or keeps meeting a Cloudflare block on any
+# check, is rotated out. "cf ok" is required by default
 # (PROTEUS_CF_TIER=mandatory, read in checklib.sh): the first flagged canary
 # writes CF_CLEAN=no and the dispatcher gives the slot no new clients from that
 # moment. The slot gets a quick second check at the next turn
@@ -110,9 +124,9 @@ PLAYABILITY_ROT_COOLDOWN="${PROTEUS_PLAYABILITY_ROT_COOLDOWN:-3600}"
 # playability otherwise: never touches FAIL_STREAK/STATUS (degrading a
 # challenged exit would evict its pins), two consecutive failures before
 # acting, one shared per-slot cooldown for every live-triggered rotation.
-# Canary-triggered rotations are also held while the ledger says the standard
-# is not attainable fleet-wide. Design: architecture.md, "Cloudflare canaries,
-# live checks and the exit ledger"
+# Rotations on a canary or on a check's Cloudflare block are also held while
+# the ledger says that standard is not attainable fleet-wide. Design:
+# architecture.md, "Cloudflare canaries, live checks and the exit ledger"
 LIVECHECK="${PROTEUS_LIVECHECK:-on}"                                  # on|off
 LIVECHECK_EVERY_N_PASSES=20
 LIVECHECK_FAILS_BEFORE_ROTATE="${PROTEUS_LIVECHECK_FAILS:-2}"
@@ -438,7 +452,7 @@ _rotating() {
     return 1
 }
 
-# Re-run the Cloudflare canaries and the mandatory custom checks on a PROMOTED
+# Re-run the Cloudflare canaries and every custom check on a PROMOTED
 # slot. Writes .cf-state.<inst> in both tiers (the tunnel card shows it; the
 # dispatcher's cf ok rule reads it in mandatory) when the run
 # observed every active canary or flagged one, and a live ledger record on every
@@ -489,25 +503,43 @@ live_check() {
         esac
     done < <(cf_canaries)
     # A custom-check trigger replaces this below; keep it for the site-wide gate.
+    # canary_trigger stays as the canaries left it, for the attainability gates.
     cf_trigger=$trigger
+    local canary_trigger=$trigger
 
-    # Mandatory custom checks, through the same probe() the gate uses.
+    # Every custom check, through the same probe() the gate uses, recorded
+    # under the gate's label (custom:<first 40 characters of the host>). The
+    # cf ok rule covers both tiers: a Cloudflare 1xxx error page means the site
+    # refused this exit outright, so the tunnel is flagged at once (the
+    # dispatcher gives it no new clients) and a second block in a row rotates
+    # it, as a canary flag does. On 2026-12-11 an advisory check's 1005 (an
+    # ASN ban) sat on a live slot unseen, because only the mandatory checks
+    # were re-probed. The rule is judged once per host after the loop (see
+    # below). Beyond it an advisory check is only recorded; a mandatory check
+    # goes on to its own streak, which acts in either tier.
     # shellcheck disable=SC2034  # NS is what probe() in checklib.sh reads.
-    local NS=$ns
-    # shellcheck disable=SC2034  # c_tier is already filtered by custom_checks.
+    local NS=$ns label cf_hosts=""
+    local -A cf_block=() cf_seen=()
     while IFS=$'\t' read -r c_tier c_url c_body; do
         [[ -n "$c_url" ]] || continue
-        host=$(cf_host "$c_url")
-        r=$(probe "custom:${host:0:40}" "$c_url" '[23][0-9][0-9]' "${c_body:-}")
-        # Same rule as the canaries, matched on the raw probe line before
-        # result_class collapses transport-fail into a plain "error".
+        host=$(cf_host "$c_url"); label="custom:${host:0:40}"
+        [[ " $cf_hosts " == *" $host "* ]] || cf_hosts="$cf_hosts $host"
+        r=$(probe "$label" "$c_url" '[23][0-9][0-9]' "${c_body:-}")
+        # Same rule as the canaries: a lost socket is not a verdict.
         if [[ "$r" == ERROR*transport-fail ]]; then
-            checks="$checks${checks:+,}custom:$host=transport"
-            _live_fail "$inst" "custom:$host" transport
+            checks="$checks${checks:+,}$label=transport"
+            [[ "$c_tier" == mandatory ]] && _live_fail "$inst" "custom:$host" transport
             continue
         fi
         cls=$(result_class "$r"); cls=${cls#* }
-        checks="$checks${checks:+,}custom:$host=$cls"
+        checks="$checks${checks:+,}$label=$cls"
+        case "$cls" in
+            block-1*) cf_block[$host]=$cls ;;
+            # A 5xx says nothing about the exit.
+            skip) ;;
+            *) cf_seen[$host]=1 ;;
+        esac
+        [[ "$c_tier" == mandatory ]] || continue
         case "$cls" in
             clean) _live_ok "$inst" "custom:$host" ;;
             # A 5xx: the site failed, not this exit (see probe in checklib.sh).
@@ -525,11 +557,47 @@ live_check() {
                         if _live_fail "$inst" "custom:$host" "$cls"; then
                             trigger="custom-check"
                             # An error can be the site; a block is a verdict on this exit.
-                            if [[ "$cls" == error ]]; then custom_errs="$custom_errs custom:$host"
+                            if [[ "$cls" == error ]]; then custom_errs="$custom_errs $label"
                             else custom_block=1; fi
                         fi ;;
         esac
-    done < <(custom_checks mandatory)
+    done < <(custom_checks all)
+
+    # The cf ok rule, once per host, so two checks on one site cannot bump the
+    # streak twice in a run or let a clean one reset its sibling's block. A
+    # block on any of the host's checks counts. The streak is cf:custom:<host>,
+    # inside the canaries' cf: namespace, so the advisory tier clears it and
+    # the quick checks stop at it. When the ledger shows a check's site
+    # blocking every exit, the blocks reflect the site's policy, so the check
+    # is set aside (cf_check_quarantined). A host
+    # this run did not see (a lost socket or a 5xx on every check) keeps its
+    # streak, unless it is the reason for the current flag: then the run counts
+    # as unreached, so it cannot clear a flag it did not observe.
+    local prev_failing block_labels=""
+    prev_failing=$(sed -n 's/^FAILING=//p' "$HEALTH_DIR/.cf-state.$inst" 2>/dev/null | head -n1)
+    for host in $cf_hosts; do
+        label="custom:${host:0:40}"
+        if [[ -n "${cf_block[$host]:-}" ]]; then
+            if cf_check_quarantined "$label"; then
+                logger -t "$LOG_TAG" "$inst live check $label Cloudflare block (${cf_block[$host]}) not counted: the site blocks every exit"
+                _live_ok "$inst" "cf:custom:$host"
+                continue
+            fi
+            failing="$failing${failing:+,}$host"
+            if _live_fail "$inst" "cf:custom:$host" "${cf_block[$host]}"; then
+                block_labels="$block_labels $label"
+                cf_trigger=cf-block
+                [[ "$trigger" == custom-check ]] || trigger=cf-block
+            fi
+        elif [[ -n "${cf_seen[$host]:-}" ]]; then
+            _live_ok "$inst" "cf:custom:$host"
+        elif [[ ",$prev_failing," == *",$host,"* ]]; then
+            # Counted in the streak as an unreachable canary is, so a site
+            # that stays down caps the quick checks; it never rotates.
+            n_unreached=$((n_unreached + 1))
+            _live_fail "$inst" "cf:custom:$host" transport || true
+        fi
+    done
 
     # A rotation that started while we were probing has already replaced the
     # exit, so everything above describes an IP this slot no longer holds.
@@ -579,8 +647,8 @@ live_check() {
     # every hour. A block is a verdict on this exit and rotates whatever the
     # fleet shows. A managed challenge is not a failure at all (see the case
     # above). This runs after the ledger record above, so the
-    # count includes this slot. A canary that tripped in the same run keeps its
-    # own trigger and gates.
+    # count includes this slot. A Cloudflare trigger from the same run (a
+    # canary, or a check's Cloudflare block) keeps its own trigger and gates.
     if [[ "$trigger" == "custom-check" ]] && (( ! custom_block )); then
         local l n slots why=""
         slots=$(live_slot_count)
@@ -594,20 +662,41 @@ live_check() {
         fi
     fi
 
-    # In advisory nothing acts on a canary. Clear the canary streaks on every
+    # In advisory nothing acts on the cf ok rule. Clear its streaks (the
+    # canaries' and the checks' Cloudflare blocks, all under cf:) on every
     # run, so a later switch to mandatory starts from zero and needs two fresh
     # failures. This comes before the pause gate, so a pause keeps no streak.
     # A custom-check trigger goes on to the gates below.
     if [[ "$CF_TIER" != "mandatory" ]]; then
         rm -f "$HEALTH_DIR/.livecheck-fails.$inst.cf:"*
-        if [[ "$trigger" == "cf-canary" ]]; then
-            logger -t "$LOG_TAG" "$inst canary failing but cf ok is not required (PROTEUS_CF_TIER=$CF_TIER); not rotating"
-            return 0
-        fi
+        case "$trigger" in
+            cf-canary)
+                logger -t "$LOG_TAG" "$inst canary failing but cf ok is not required (PROTEUS_CF_TIER=$CF_TIER); not rotating"
+                return 0 ;;
+            cf-block)
+                logger -t "$LOG_TAG" "$inst Cloudflare block on a check but cf ok is not required (PROTEUS_CF_TIER=$CF_TIER); not rotating"
+                return 0 ;;
+        esac
     fi
     [[ -n "$trigger" ]] || return 0
     if [[ -f "$STATE_DIR/rotation-paused" ]]; then
         logger -t "$LOG_TAG" "$inst live-check rotation suppressed (paused)"; return 0
+    fi
+    # A check's Cloudflare block that too few exits get past fleet-wide would
+    # mostly rotate into all-fail attempts, so it is held, as a canary is below.
+    # The flag stays, so the tunnel still gets no new clients. A canary that
+    # tripped in the same run goes on under its own gate.
+    if [[ "$trigger" == "cf-block" ]]; then
+        local l held="" n_slots
+        n_slots=$(live_slot_count)
+        for l in $block_labels; do
+            cf_check_attainable "$l" "$n_slots" || held="$held${held:+, }$l"
+        done
+        if [[ -n "$held" ]]; then
+            logger -t "$LOG_TAG" "$inst Cloudflare block not acted on: $held lets too few exits through fleet-wide; not rotating"
+            trigger=$canary_trigger
+            [[ -n "$trigger" ]] || return 0
+        fi
     fi
     if [[ "$trigger" == "cf-canary" ]] && ! cf_attainable "$active_hosts" "$(live_slot_count)"; then
         logger -t "$LOG_TAG" "$inst canary failing but the standard is not attainable fleet-wide; not rotating"
@@ -785,8 +874,62 @@ warm_dns6() {
     # hazard is gone for an in-tunnel resolver — Proton does not rate-limit its
     # own gateway address and the query never leaves the tunnel — so if this
     # ever forwards to a public resolver again, restore +tcp first.
-    ip netns exec "$DNS_NS" dig @10.2.0.1 +time=2 +tries=1 . NS \
-        >/dev/null 2>&1 || true
+    # The run of failed queries is the DNS tunnel's fail streak for
+    # agent_slots, which shows the tunnel its certificate again once the
+    # streak reaches DEGRADED_AFTER (an Ultra server that lost the session).
+    local f="$HEALTH_DIR/.${DNS_NS#ns-}-dig-fails" n=0
+    if ip netns exec "$DNS_NS" dig @10.2.0.1 +time=2 +tries=1 . NS >/dev/null 2>&1; then
+        n=0
+    else
+        [[ -r "$f" ]] && n=$(<"$f")
+        [[ "$n" =~ ^[0-9]+$ ]] || n=0
+        n=$((n + 1))
+    fi
+    printf '%s\n' "$n" > "$f.tmp" && mv "$f.tmp" "$f"
+}
+
+# agent_check <tunnel>: present <tunnel>'s certificate to Proton's local agent
+# from the tunnel's namespace (see proton-agent) and keep the agent's one-line
+# answer in .agent-state.<tunnel>. A change of answer is logged, so a jail
+# shows up in the journal once with its reason code, not every five minutes.
+# The domain comes from the conf header, which is third-party data, so it keeps
+# only host-name characters.
+agent_check() {
+    local inst=$1 conf dom out rc=0 f prev=""
+    conf=$(awk -F= '/^WG_CONF=/ {print $2; exit}' "${PROTEUS_STATE_DIR:-/etc/proteus/state}/$inst.state" 2>/dev/null)
+    dom=$(sed -n 's/^# physical_domain=//p' "$conf" 2>/dev/null | head -n1 | tr -cd 'A-Za-z0-9.-')
+    out=$(ip netns exec "ns-$inst" timeout 10 "$AGENT_BIN" --slot "$inst" --timeout 6 \
+          ${dom:+--domain "$dom"} 2>&1) || rc=$?
+    out=$(printf '%s' "$out" | head -n1 | tr -d '\000-\037')
+    local cur="${out:-no answer} (rc=$rc)"
+    f="$HEALTH_DIR/.agent-state.$inst"
+    if [[ -r "$f" ]]; then prev=$(head -n1 "$f"); else prev="(none)"; fi
+    if [[ "$cur" != "$prev" ]]; then
+        logger -t "$LOG_TAG" "$inst agent: $cur"
+    fi
+    printf '%s\n' "$cur" > "$f.tmp" && mv "$f.tmp" "$f"
+}
+
+# agent_slots <pass> <tunnel list>: the tunnels that present their certificate
+# this pass (see AGENT_EVERY_N_PASSES), space-separated.
+agent_slots() {
+    local pass=$1 list=$2 turn inst streak out=""
+    turn=$(pick_throughput_slot "$((pass + 3))" "$AGENT_EVERY_N_PASSES" "$list")
+    for inst in $list; do
+        if [[ "ns-$inst" == "$DNS_NS" ]]; then
+            # The DNS tunnel has no health file; warm_dns6 counts its failures.
+            streak=$(cat "$HEALTH_DIR/.$inst-dig-fails" 2>/dev/null)
+        else
+            streak=$(_health_get "$HEALTH_DIR/$inst.state" FAIL_STREAK)
+        fi
+        [[ "$streak" =~ ^[0-9]+$ ]] || streak=0
+        if [[ "$inst" == "$turn" || ! -e "$HEALTH_DIR/.agent-state.$inst" ]] \
+                || (( streak >= DEGRADED_AFTER )); then
+            [[ "$inst" == proton-* ]] && _rotating "$inst" && continue
+            out="$out $inst"
+        fi
+    done
+    printf '%s' "${out# }"
 }
 
 # One-slot entrypoint for proteus-livecheck@<slot>.service. A canary basket can
@@ -871,6 +1014,18 @@ fi
 # One resolution per pass, shared by every warm_one job below.
 WARMUP_IP=$(_warmup_ip)
 
+# Tunnels that show their certificate to Proton's local agent this pass
+# (agent_check; see AGENT_EVERY_N_PASSES): any without a recorded answer, any
+# slot that has started failing, and one in turn. The DNS tunnel takes part
+# when its state file exists. The offset keeps the turn off the passes the
+# heavy probes use. A slot that is rotating is skipped.
+ag_slots=""
+if (( AGENT_EVERY_N_PASSES > 0 )); then
+    ag_list="$slot_list"
+    [[ -r "/etc/proteus/state/${DNS_NS#ns-}.state" ]] && ag_list="$ag_list ${DNS_NS#ns-}"
+    ag_slots=$(agent_slots "$pass_counter" "${ag_list# }")
+fi
+
 # Live egress IP for the UI: refresh the one exit measured longest ago. The
 # .meta EXIT_IP is a mint-time snapshot that goes stale as Proton's exit-NAT
 # address drifts, so a per-slot .egress sidecar keeps the card matching what
@@ -895,4 +1050,5 @@ done
 # Backgrounded with the rest: one small Cloudflare trace per pass, so a slow
 # slot never holds the pass open.
 [[ -n "$eg_slot" ]] && refresh_egress "$eg_slot" &
+for s in $ag_slots; do agent_check "$s" & done
 wait

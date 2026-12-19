@@ -98,6 +98,35 @@ cf_quarantined() {
     return 0
 }
 
+# cf_check_quarantined <check-label> -> 0 when the ledger shows the custom
+# check's site blocking every exit through Cloudflare, so the cf ok rule sets
+# the check aside (see ledger.check_quarantined). A tool failure counts as
+# quarantined, as in cf_quarantined, so the rule neither fails a candidate nor
+# flags a tunnel, and a broken ledger cannot wedge rotation. At the gate only an
+# advisory check asks this, because a mandatory check fails the exit on its own
+# terms. The live check asks it for every check whose site answered with a
+# Cloudflare block, and a mandatory check's own failure streak counts that
+# block whatever the answer is.
+cf_check_quarantined() {
+    local rc=0
+    python3 "$LEDGER_PY" quarantined --path "$LEDGER_FILE" --check "$1" \
+        --min-exits "$CF_QUARANTINE_MIN_EXITS" 2>/dev/null || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        1) return 1 ;;
+    esac
+    echo "checklib: quarantine lookup failed for $1 (rc=$rc); not counted this run" >&2
+    return 0
+}
+
+# cf_check_attainable <check-label> <live-slot-count> -> exit 0 when enough
+# exits got past the check's site without a Cloudflare block in 24 h for every
+# slot to hold one (ledger.check_attainable). Like cf_attainable, a tool
+# failure reads as not attainable, which only holds a live rotation.
+cf_check_attainable() {
+    python3 "$LEDGER_PY" attainable --path "$LEDGER_FILE" --check "$1" --slots "$2" 2>/dev/null
+}
+
 cf_attainable() { # <active-hosts-csv> <live-slot-count> -> exit 0 when attainable
     python3 "$LEDGER_PY" attainable --path "$LEDGER_FILE" --hosts "$1" --slots "$2" 2>/dev/null
 }
@@ -244,6 +273,9 @@ result_class() {
         BLOCK:cf-1*)        echo "$label block-${reason#cf-}" ;;
         BLOCK:*)            echo "$label block" ;;
         SKIP:*)             echo "$label skip" ;;
+        # A lost socket says nothing about the exit. As "error" it would read
+        # as an exit the site let through, and lift a check's quarantine.
+        ERROR:transport-fail) echo "$label transport" ;;
         *)                  echo "$label error" ;;
     esac
 }

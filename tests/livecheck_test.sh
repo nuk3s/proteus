@@ -45,8 +45,12 @@ fi
 if [ "$host" = "two.invalid" ] && [ -e "$FIX/start-rotation" ]; then
   touch "$FIX/rotating"
 fi
+# A fixture keyed by the whole URL (scheme dropped, / : ? as _) beats one
+# keyed by the host, so two checks on one host can answer differently.
+k=$host; pk=$(printf '%s' "$url" | sed -E 's#^https?://##' | tr '/:?' '___')
+[ -r "$FIX/$pk.code" ] && k=$pk
 code=200
-[ -r "$FIX/$host.code" ] && code=$(cat "$FIX/$host.code")
+[ -r "$FIX/$k.code" ] && code=$(cat "$FIX/$k.code")
 # 000: curl never got an answer. Empty header/body files and a curl-ish failure
 # exit, so probe()/cf_probe_canary classify it as transport.
 if [ "$code" = "000" ]; then
@@ -54,8 +58,8 @@ if [ "$code" = "000" ]; then
   [ -n "$out" ] && : > "$out"
   printf '000'; exit 7
 fi
-if [ -n "$hdr" ]; then : > "$hdr"; [ -r "$FIX/$host.hdr" ] && cat "$FIX/$host.hdr" > "$hdr"; fi
-if [ -n "$out" ]; then : > "$out"; [ -r "$FIX/$host.body" ] && cat "$FIX/$host.body" > "$out"; fi
+if [ -n "$hdr" ]; then : > "$hdr"; [ -r "$FIX/$k.hdr" ] && cat "$FIX/$k.hdr" > "$hdr"; fi
+if [ -n "$out" ]; then : > "$out"; [ -r "$FIX/$k.body" ] && cat "$FIX/$k.body" > "$out"; fi
 printf '%s' "$code"
 CURLEOF
 cat > "$TMP/bin/systemctl" <<'SCEOF'
@@ -180,7 +184,9 @@ echo 1 > "$TMP/health/.livecheck-fails.proton-1.custom:cust.invalid"
 run_check
 assert_eq "$(rotations)" "1" "custom-check rotation"
 assert_eq "$(cat "$TMP/run/proton-1")" custom-check "trigger names the custom check"
-assert_eq "$(grep -c adv.invalid "$FIX/hits.log")" 0 "advisory custom checks are not live-watched"
+assert_eq "$(grep -c adv.invalid "$FIX/hits.log")" 1 "advisory custom checks are live-watched too"
+assert_eq "$(cfstate CF_CLEAN)" no "the mandatory check's Cloudflare block flags the tunnel"
+assert_eq "$(cfstate FAILING)" two.invalid,cust.invalid "...and lists the check's host after the challenged canary"
 rm -f "$TMP/checks.json" "$TMP/ledger.jsonl" "$TMP/health/.live-lastrot.proton-1"
 
 echo "a quarantined canary is probed but not counted"
@@ -344,6 +350,205 @@ assert_eq "$(cat "$TMP/run/proton-1")" cf-canary "trigger names the canary watch
 fix two.invalid 200 cf
 rm -f "$TMP/checks.json" "$TMP/ledger.jsonl" "$TMP/health/.live-lastrot.proton-1" "$TMP/health/.livecheck-fails.proton-1."* \
   "$TMP/state/proton-3.state" "$TMP/state/proton-4.state" "$TMP/state/proton-5.state"
+
+# The cf ok rule reaches every custom check: a Cloudflare 1xxx error page means
+# the site refused this exit outright, whatever tier the operator gave the
+# check. Measured 2026-12-11: an advisory forum check answered 1005 (an ASN
+# ban) on a live slot, and nothing re-probed it.
+cfok_reset() {
+  clear_logs; rm -f "$TMP/ledger.jsonl" "$TMP/health/.live-lastrot.proton-1" "$TMP/run/proton-1" \
+    "$TMP/health/.livecheck-fails.proton-1."* "$TMP/health/.cf-state.proton-1"
+  fix one.invalid 200 cf; fix two.invalid 200 cf
+  printf '{"checks":[{"url":"https://adv.invalid/","tier":"advisory"}]}' > "$TMP/checks.json"
+}
+last_check() { python3 -c "import json;print(json.loads(open('$TMP/ledger.jsonl').read().splitlines()[-1])['checks'].get('$1'))"; }
+
+echo "cf ok: an advisory check's Cloudflare block flags the tunnel at once, and a confirmed one rotates"
+cfok_reset; fix adv.invalid 403 cf 'error code: 1005'
+run_check
+assert_eq "$(cfstate CF_CLEAN)" no "CF_CLEAN=no at once: the dispatcher gives the tunnel no new clients"
+assert_eq "$(cfstate FAILING)" adv.invalid "the check's host is recorded as failing"
+assert_eq "$(fails cf:custom:adv.invalid)" "1" "a streak under the cf ok rule"
+assert_eq "$(logged 'cf:custom:adv.invalid FAIL (block-1005) (1/2)')" y "failure logged with the class"
+assert_eq "$(ledger_verdict)" fail "the exit fails in the ledger"
+assert_eq "$(last_check custom:adv.invalid)" block-1005 "the ledger records the check's class"
+assert_eq "$(rotations)" "0" "one failure -> no rotation"
+run_check
+assert_eq "$(rotations)" "1" "a confirmed block rotates"
+assert_eq "$(cat "$TMP/run/proton-1")" cf-block "trigger names the Cloudflare block"
+assert_eq "$(fails cf:custom:adv.invalid)" "0" "counters reset after triggering"
+
+echo "cf ok: a 1xxx page without a code counts as well"
+cfok_reset; fix adv.invalid 403 cf '<title>Attention Required! | Cloudflare</title>'
+run_check
+assert_eq "$(cfstate FAILING)" adv.invalid "block-1xxx flags the tunnel"
+
+echo "cf ok: an advisory check's other answers are recorded and never acted on"
+for spec in "403 nocf" "403 chal" "404 cf" "200 cf"; do
+  cfok_reset; fix adv.invalid $spec
+  echo 1 > "$TMP/health/.livecheck-fails.proton-1.cf:custom:adv.invalid"
+  run_check; run_check
+  assert_eq "$(cfstate CF_CLEAN)" yes "$spec: the tunnel stays cf ok"
+  assert_eq "$(rotations)" "0" "$spec: no rotation"
+  assert_eq "$(ledger_verdict)" pass "$spec: the exit passes in the ledger"
+  assert_eq "$(fails cf:custom:adv.invalid)" "0" "$spec: an earlier block streak is reset"
+done
+assert_eq "$(logged 'cf:custom:adv.invalid recovered')" y "the recovery is logged"
+assert_eq "$(last_check custom:adv.invalid)" clean "the class is recorded for an advisory check"
+
+echo "cf ok: a 5xx or a lost socket on an advisory check leaves the block streak where it was"
+for spec in "502 cf" "000 nocf"; do
+  cfok_reset; fix adv.invalid $spec
+  echo 1 > "$TMP/health/.livecheck-fails.proton-1.cf:custom:adv.invalid"
+  run_check
+  assert_eq "$(fails cf:custom:adv.invalid)" "1" "$spec: the streak is kept"
+  assert_eq "$(rotations)" "0" "$spec: no rotation"
+done
+
+echo "cf ok: the attainability gate does not hold a check's Cloudflare block"
+cfok_reset
+for i in $(seq 1 11); do
+  python3 "$ROOT/etc/proteus/bin/ledger.py" append --path "$TMP/ledger.jsonl" --exit-ip "10.7.7.$i" \
+    --entry-ip "10.6.6.$i" --slot proton-1 --source gate --verdict fail --canaries "one.invalid=clean,two.invalid=challenge"
+done
+fix adv.invalid 403 cf 'error code: 1005'
+echo 1 > "$TMP/health/.livecheck-fails.proton-1.cf:custom:adv.invalid"
+run_check
+assert_eq "$(rotations)" "1" "the block rotates although the canary standard is not attainable"
+assert_eq "$(logged 'not attainable')" n "the canary gate is not consulted"
+
+echo "cf ok: a check whose site blocks every exit through Cloudflare is set aside"
+cfok_reset
+for i in $(seq 1 8); do
+  python3 "$ROOT/etc/proteus/bin/ledger.py" append --path "$TMP/ledger.jsonl" --exit-ip "10.5.6.$i" \
+    --entry-ip "10.4.6.$i" --slot proton-1 --source gate --verdict fail --checks "custom:adv.invalid=block-1020"
+done
+fix adv.invalid 403 cf 'error code: 1020'
+echo 1 > "$TMP/health/.livecheck-fails.proton-1.cf:custom:adv.invalid"
+run_check
+assert_eq "$(cfstate CF_CLEAN)" yes "the tunnel stays cf ok"
+assert_eq "$(logged 'custom:adv.invalid Cloudflare block (block-1020) not counted: the site blocks every exit')" y \
+  "the set-aside block is logged"
+assert_eq "$(fails cf:custom:adv.invalid)" "0" "the streak is reset"
+assert_eq "$(rotations)" "0" "no rotation"
+assert_eq "$(ledger_verdict)" pass "the exit passes in the ledger"
+
+echo "cf ok: a check standard that too few exits meet holds the rotation, and the flag stays"
+cfok_reset
+for i in $(seq 1 11); do
+  python3 "$ROOT/etc/proteus/bin/ledger.py" append --path "$TMP/ledger.jsonl" --exit-ip "10.5.7.$i" \
+    --entry-ip "10.4.7.$i" --slot proton-1 --source gate --verdict fail \
+    --canaries "one.invalid=clean,two.invalid=clean" --checks "custom:adv.invalid=block-1005"
+done
+python3 "$ROOT/etc/proteus/bin/ledger.py" append --path "$TMP/ledger.jsonl" --exit-ip "10.5.7.99" \
+  --entry-ip "10.4.7.99" --slot proton-1 --source gate --verdict pass \
+  --canaries "one.invalid=clean,two.invalid=clean" --checks "custom:adv.invalid=clean"
+# Two exits that met the canary standard and never met the check, so the canary
+# standard is attainable while the check's is not.
+for i in 1 2; do
+  python3 "$ROOT/etc/proteus/bin/ledger.py" append --path "$TMP/ledger.jsonl" --exit-ip "10.5.8.$i" \
+    --entry-ip "10.4.8.$i" --slot proton-2 --source gate --verdict pass --canaries "one.invalid=clean,two.invalid=clean"
+done
+fix adv.invalid 403 cf 'error code: 1005'
+echo 1 > "$TMP/health/.livecheck-fails.proton-1.cf:custom:adv.invalid"
+run_check
+assert_eq "$(rotations)" "0" "held: 1 exit got through in 24 h, fewer than the 2 live slots"
+assert_eq "$(logged 'custom:adv.invalid lets too few exits through fleet-wide; not rotating')" y "reason logged"
+assert_eq "$(cfstate FAILING)" adv.invalid "the flag stays, so the tunnel still gets no new clients"
+assert_eq "$(fails cf:custom:adv.invalid)" "2" "the streak still climbs"
+echo "...but a canary that tripped in the same run still rotates under its own gate"
+echo 1 > "$TMP/health/.livecheck-fails.proton-1.cf:two.invalid"; fix two.invalid 403 chal
+run_check
+assert_eq "$(rotations)" "1" "the canary rotates"
+assert_eq "$(cat "$TMP/run/proton-1")" cf-canary "trigger names the canary watch"
+fix two.invalid 200 cf
+
+echo "cf ok: two checks on one host are judged once per run, and a block on either counts"
+cfok_reset
+printf '{"checks":[{"url":"https://adv.invalid/a","tier":"advisory"},{"url":"https://adv.invalid/b","tier":"advisory"}]}' > "$TMP/checks.json"
+fix adv.invalid_a 403 cf 'error code: 1005'; fix adv.invalid_b 200 cf
+run_check
+assert_eq "$(fails cf:custom:adv.invalid)" "1" "the clean check does not reset its sibling's block"
+assert_eq "$(cfstate FAILING)" adv.invalid "the host is listed once"
+run_check
+assert_eq "$(rotations)" "1" "a confirmed block rotates"
+cfok_reset
+printf '{"checks":[{"url":"https://adv.invalid/a","tier":"advisory"},{"url":"https://adv.invalid/b","tier":"advisory"}]}' > "$TMP/checks.json"
+fix adv.invalid_a 403 cf 'error code: 1005'; fix adv.invalid_b 403 cf 'error code: 1005'
+run_check
+assert_eq "$(fails cf:custom:adv.invalid)" "1" "two blocked checks on one host count one failure, not two"
+assert_eq "$(rotations)" "0" "so one run never rotates"
+rm -f "$FIX"/adv.invalid_a.* "$FIX"/adv.invalid_b.*
+
+echo "cf ok: a flag from a check stays when the next run cannot see that check"
+for spec in "000 nocf" "502 cf"; do
+  cfok_reset; fix adv.invalid $spec
+  printf 'CF_CLEAN=no\nAT=5\nFAILING=adv.invalid\n' > "$TMP/health/.cf-state.proton-1"
+  run_check
+  assert_eq "$(cfstate CF_CLEAN)" no "$spec: the flag is not cleared without an observation"
+  assert_eq "$(cfstate AT)" 5 "$spec: the verdict is left as it was"
+  assert_eq "$(fails cf:custom:adv.invalid)" "1" \
+    "$spec: the unseen run counts in the streak, so the quick checks stop, as for an unreachable canary"
+  assert_eq "$(rotations)" "0" "$spec: and it never rotates"
+  rm -f "$TMP/health/.cf-state.proton-1"
+  run_check
+  assert_eq "$(cfstate CF_CLEAN)" yes "$spec: a check that was not failing does not hold back cf ok"
+done
+
+echo "cf ok: a host longer than 40 characters gets one ledger label at the gate and live"
+cfok_reset
+LONGH=a-very-long-host-name-used-for-the-label-test.invalid
+printf '{"checks":[{"url":"https://%s/","tier":"advisory"}]}' "$LONGH" > "$TMP/checks.json"
+fix "$LONGH" 200 cf
+run_check
+assert_eq "$(last_check "custom:${LONGH:0:40}")" clean "the live record uses the gate's 40-character label"
+rm -f "$FIX/$LONGH".*
+
+echo "cf ok: a broken ledger tool sets the check aside instead of acting on it"
+cfok_reset; fix adv.invalid 403 cf 'error code: 1005'
+echo 1 > "$TMP/health/.livecheck-fails.proton-1.cf:custom:adv.invalid"
+run_check PROTEUS_LEDGER_PY=/nonexistent/ledger.py
+assert_eq "$(rotations)" "0" "no rotation"
+assert_eq "$(cfstate CF_CLEAN)" yes "no flag"
+
+echo "cf ok: a mandatory check's Cloudflare block flags the tunnel, and its own streak rotates"
+cfok_reset
+printf '{"checks":[{"url":"https://cust.invalid/","tier":"mandatory"}]}' > "$TMP/checks.json"
+fix cust.invalid 403 cf 'error code: 1020'
+run_check
+assert_eq "$(cfstate FAILING)" cust.invalid "flagged at once"
+assert_eq "$(rotations)" "0" "one failure -> no rotation"
+run_check
+assert_eq "$(rotations)" "1" "rotation"
+assert_eq "$(cat "$TMP/run/proton-1")" custom-check "trigger names the custom check"
+
+echo "cf ok: a site-wide custom-check error does not hide a Cloudflare block in the same run"
+cfok_reset
+for s in 3 4 5; do printf 'INSTANCE=proton-%s\n' "$s" > "$TMP/state/proton-$s.state"; done
+printf '{"checks":[{"url":"https://cust.invalid/","tier":"mandatory","body":"Merch"},{"url":"https://adv.invalid/","tier":"advisory"}]}' > "$TMP/checks.json"
+sibling proton-2 error; sibling proton-3 error
+echo 1 > "$TMP/health/.livecheck-fails.proton-1.custom:cust.invalid"
+echo 1 > "$TMP/health/.livecheck-fails.proton-1.cf:custom:adv.invalid"
+fix cust.invalid 200 cf 'a redesigned page'; fix adv.invalid 403 cf 'error code: 1005'
+run_check
+assert_eq "$(logged 'custom:cust.invalid fails on 3 of 5 live slots')" y "the site-wide error is recognised"
+assert_eq "$(rotations)" "1" "the Cloudflare block still rotates"
+assert_eq "$(cat "$TMP/run/proton-1")" cf-block "trigger names the Cloudflare block"
+rm -f "$TMP/state/proton-3.state" "$TMP/state/proton-4.state" "$TMP/state/proton-5.state"
+
+echo "cf ok not required (advisory tier): a check's Cloudflare block is shown, nothing acts"
+cfok_reset; fix adv.invalid 403 cf 'error code: 1005'
+echo 1 > "$TMP/health/.livecheck-fails.proton-1.cf:custom:adv.invalid"
+run_check PROTEUS_CF_TIER=advisory
+assert_eq "$(cfstate CF_CLEAN)" no "the flag is recorded for the tunnel card"
+assert_eq "$(cfstate FAILING)" adv.invalid "the failing host is recorded"
+assert_eq "$(ledger_verdict)" pass "a ledger pass, as for a canary flag"
+assert_eq "$(rotations)" "0" "no rotation"
+assert_eq "$(logged 'Cloudflare block on a check but cf ok is not required (PROTEUS_CF_TIER=advisory); not rotating')" y \
+  "the log says that cf ok is not required"
+[[ -e "$TMP/health/.livecheck-fails.proton-1.cf:custom:adv.invalid" ]] && r=present || r=absent
+assert_eq "$r" absent "the streak is cleared, as a canary's is"
+cfok_reset; rm -f "$TMP/checks.json"
 
 echo "a slot mid-rotation is skipped entirely"
 clear_logs; rm -f "$TMP/health/.cf-state.proton-1" "$TMP/health/.livecheck-fails.proton-1.cf:two.invalid"
@@ -550,6 +755,13 @@ assert_eq "$(quick proton-5 'proton-5 proton-7')" "proton-5 proton-7" \
 echo 2 > "$QH/.livecheck-fails.proton-7.cf:b"
 assert_eq "$(quick proton-5 'proton-5 proton-7')" "proton-5" \
   "a malformed verdict whose streak is at the threshold gets only its round-robin turn"
+# A flag from a check's Cloudflare block carries its streak under cf:custom:,
+# so the same bound applies to it.
+printf 'CF_CLEAN=no\nAT=1\nFAILING=x\n' > "$QH/.cf-state.proton-8"; echo 1 > "$QH/.livecheck-fails.proton-8.cf:custom:x"
+assert_eq "$(quick proton-5 'proton-5 proton-8')" "proton-5 proton-8" "an unconfirmed Cloudflare block on a check is quick"
+echo 2 > "$QH/.livecheck-fails.proton-8.cf:custom:x"
+assert_eq "$(quick proton-5 'proton-5 proton-8')" "proton-5" \
+  "a confirmed Cloudflare block on a check gets only its round-robin turn"
 # The stub's rotating marker covers every slot, so keep it to this one assert.
 touch "$FIX/rotating"
 assert_eq "$(quick proton-5 'proton-5 proton-3')" "proton-5" "a rotating slot is never quick"

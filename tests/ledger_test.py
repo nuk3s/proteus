@@ -497,3 +497,86 @@ def test_sitewide_cli_prints_the_count_and_answers_by_exit_code(tmp_path: Path, 
     assert capsys.readouterr().out.strip() == "3"
     assert ledger.main(["sitewide", "--path", str(p), "--label", L, "--slots", "7"]) == 1
     assert capsys.readouterr().out.strip() == "3"
+
+
+# --- the cf ok rule for custom checks: a check every exit fails is the site ---
+C = "custom:shop.invalid"
+
+
+def test_per_check_cf_counts_exits_a_cloudflare_block_spared() -> None:
+    """(distinct exits seen, distinct exits with no Cloudflare 1xxx block). A
+    challenge, a plain 403 or an error is not a Cloudflare block, so it spares
+    the exit; transport and skip say nothing about the exit and are ignored."""
+    recs = [
+        rec(NOW - 10, "a", checks={C: "block-1005"}),
+        rec(NOW - 20, "a", checks={C: "clean"}),            # same exit, counted once
+        rec(NOW - 30, "b", checks={C: "block-1xxx"}),
+        rec(NOW - 40, "c", checks={C: "challenge"}),
+        rec(NOW - 50, "d", checks={C: "block"}),
+        rec(NOW - 60, "e", checks={C: "transport"}),
+        rec(NOW - 70, "f", checks={C: "skip"}),
+        rec(NOW - 80, "g", checks={"custom:other.invalid": "block-1005"}),
+        rec(NOW - 90, "h", checks={C: "block-1005"}, source="promote"),
+        rec(NOW - 2 * 86400, "i", checks={C: "block-1005"}),
+    ]
+    assert ledger.per_check_cf(recs, C, NOW) == (4, 3)
+
+
+def test_check_quarantine_needs_min_exits_all_cloudflare_blocked() -> None:
+    blocked = [rec(NOW - i, f"10.1.1.{i}", checks={C: "block-1020"}) for i in range(1, 9)]
+    assert ledger.check_quarantined(blocked, C, NOW, min_exits=8)
+    assert not ledger.check_quarantined(blocked[:7], C, NOW, min_exits=8)
+    one_spared = blocked + [rec(NOW - 99, "10.1.1.99", checks={C: "block"})]
+    assert not ledger.check_quarantined(one_spared, C, NOW, min_exits=8)
+
+
+def test_check_quarantine_survives_odd_records() -> None:
+    recs = [{"ts": NOW, "source": "gate", "exit_ip": "a", "checks": "nope"},
+            {"ts": NOW, "source": "live", "checks": {C: "block-1005"}},
+            {"source": "gate", "exit_ip": "b", "checks": {C: "block-1005"}}]
+    assert ledger.per_check_cf(recs, C, NOW) == (0, 0)
+
+
+def test_main_quarantined_by_check_label(tmp_path: Path) -> None:
+    p = tmp_path / "l.jsonl"
+    now = int(time.time())
+    for i in range(1, 10):
+        ledger.append(str(p), rec(now - i, f"10.6.6.{i}", checks={C: "block-1020"}))
+    assert ledger.main(["quarantined", "--path", str(p), "--check", C]) == 0
+    assert ledger.main(["quarantined", "--path", str(p), "--check", "custom:else.invalid"]) == 1
+    # Exactly one of --host and --check is accepted.
+    assert ledger.main(["quarantined", "--path", str(p)]) != 0
+    assert ledger.main(["quarantined", "--path", str(p), "--host", "h", "--check", C]) != 0
+
+
+def test_check_attainable_presumed_true_on_thin_ledger() -> None:
+    """Fewer than 10 gate records of the check in 24 h: too thin to judge."""
+    recs = [rec(NOW - i, f"10.1.2.{i}", checks={C: "block-1005"}) for i in range(1, 10)]
+    assert ledger.check_attainable(recs, C, NOW, slots=5)
+
+
+def test_check_attainable_needs_slots_distinct_spared_exits_in_24h() -> None:
+    blocked = [rec(NOW - i, f"10.2.3.{i}", verdict="fail", checks={C: "block-1005"}) for i in range(1, 12)]
+    spared = [rec(NOW - 100 - i, f"10.3.4.{i}", checks={C: "clean"}) for i in range(1, 6)]
+    assert ledger.check_attainable(blocked + spared, C, NOW, slots=5)
+    assert not ledger.check_attainable(blocked + spared[:4], C, NOW, slots=5)
+    # Live records count as spared exits too: a live slot re-confirms its exit.
+    live_spared = [rec(NOW - 100, "10.3.4.9", source="live", checks={C: "clean"})]
+    assert ledger.check_attainable(blocked + spared[:4] + live_spared, C, NOW, slots=5)
+    old = [rec(NOW - 2 * 86400 - i, f"10.4.5.{i}", checks={C: "clean"}) for i in range(1, 6)]
+    assert not ledger.check_attainable(blocked + old, C, NOW, slots=5)
+    # Gate records without the check do not make the ledger look thick.
+    other = [rec(NOW - i, f"10.5.6.{i}", checks={}) for i in range(1, 30)]
+    assert ledger.check_attainable(blocked[:9] + other, C, NOW, slots=5)
+
+
+def test_main_attainable_by_check_label(tmp_path: Path) -> None:
+    p = tmp_path / "l.jsonl"
+    now = int(time.time())
+    for i in range(1, 12):
+        ledger.append(str(p), rec(now - i, f"10.6.7.{i}", verdict="fail", checks={C: "block-1005"}))
+    ledger.append(str(p), rec(now - 50, "10.6.8.1", checks={C: "clean"}))
+    assert ledger.main(["attainable", "--path", str(p), "--check", C, "--slots", "1"]) == 0
+    assert ledger.main(["attainable", "--path", str(p), "--check", C, "--slots", "2"]) == 1
+    # Exactly one of --hosts and --check is accepted.
+    assert ledger.main(["attainable", "--path", str(p), "--hosts", "h", "--check", C]) == 2

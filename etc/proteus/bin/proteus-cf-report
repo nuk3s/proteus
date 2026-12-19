@@ -103,7 +103,7 @@ def agreement(records, hosts, active_hosts, now: int, window_s: int = 7 * DAY) -
             continue
         can = r["canaries"]
         for label, cls in r["checks"].items():
-            if not label.startswith("custom:") or cls in ("error", "skip"):
+            if not label.startswith("custom:") or cls in ("error", "skip", "transport"):
                 continue
             row = rows.setdefault(label, {"rejected": 0, "passed": 0,
                                           **{h: _new_counters() for h in hosts},

@@ -38,9 +38,10 @@ cat > "$TMP/bin/vpnns-down.sh" <<'EOF'
 echo "$*" >> "$FIX/down.log"
 exit 0
 EOF
+# ip: runs the command, and tells it which namespace it was asked for.
 cat > "$TMP/bin/ip" <<'EOF'
 #!/usr/bin/env bash
-[ "$1" = "netns" ] && [ "$2" = "exec" ] && { shift 3; exec "$@"; }
+[ "$1" = "netns" ] && [ "$2" = "exec" ] && { export STUB_NS=$3; shift 3; exec "$@"; }
 exit 0
 EOF
 # wg: every endpoint completes a handshake, except those listed in fix/dead.eps.
@@ -52,10 +53,18 @@ else
   echo "peer $(date +%s)"
 fi
 EOF
+# curl: an endpoint listed in fix/noegress.eps completes the handshake but
+# carries no traffic, so the egress probe dies the way it does on the gateway.
 cat > "$TMP/bin/curl" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
-  *cdn-cgi/trace*) printf 'fl=12a34\nh=1.1.1.1\nip=%s\nts=1788470000\n' "$(cat "$FIX/current.exit")";;
+  *cdn-cgi/trace*)
+    cat "$FIX/current.exit" >> "$FIX/trace.log"
+    if grep -qxF "$(cat "$FIX/current.exit" 2>/dev/null)" "$FIX/noegress.eps" 2>/dev/null; then
+      echo "curl: (35) TLS connect error: error:0A000126:SSL routines::unexpected eof while reading" >&2
+      exit 35
+    fi
+    printf 'fl=12a34\nh=1.1.1.1\nip=%s\nts=1788470000\n' "$(cat "$FIX/current.exit")";;
   *checkip*) cat "$FIX/current.exit";;
   *speed.cloudflare*) printf '5000000 1.0';;
   *) exit 0;;
@@ -79,6 +88,22 @@ echo "SUMMARY mandatory: pass=5 block=$rc error=0 | advisory: block=0"
 if [ "$rc" = 0 ]; then echo "VERDICT PASS"; else echo "VERDICT FAIL (mandatory block signals present)"; fi
 exit "$rc"
 EOF
+# proton-agent: logs "<netns> <argv>". A staged endpoint listed in
+# fix/jailed.eps is hard-jailed, one in fix/agenterr.eps gets no answer, and
+# everything else is connected.
+cat > "$TMP/bin/proton-agent" <<'EOF'
+#!/usr/bin/env bash
+echo "${STUB_NS:-?} $*" >> "$FIX/agent.log"
+ep=$(cat "$FIX/current.exit" 2>/dev/null)
+if [ "${STUB_NS:-}" != "ns-proton-1" ] && grep -qxF "$ep" "$FIX/jailed.eps" 2>/dev/null; then
+  echo "state=hard-jailed code=86151 final desc=Not allowed to log on this server"; exit 1
+fi
+if grep -qxF "$ep" "$FIX/agenterr.eps" 2>/dev/null; then echo "error: timeout"; exit 2; fi
+if grep -qxF "$ep" "$FIX/agentcrash.eps" 2>/dev/null; then
+  printf 'Traceback (most recent call last):\nModuleNotFoundError: agent_logic\n'; exit 1
+fi
+echo "state=connected"
+EOF
 printf '#!/usr/bin/env bash\necho "$@" >> "$FIX/systemctl.log"\n' > "$TMP/bin/systemctl"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/bin/logger"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/bin/sleep"
@@ -89,7 +114,7 @@ reset() {
   rm -rf "$TMP/state" "$TMP/run" "$TMP/health" "$TMP/auto" "$FIX"
   mkdir -p "$TMP/state" "$TMP/run" "$TMP/health" "$TMP/auto" "$FIX"
   : > "$FIX/mint.log"; : > "$FIX/systemctl.log"; : > "$FIX/mint.queue"; : > "$FIX/probe.queue"
-  : > "$FIX/probe.log"; : > "$FIX/down.log"
+  : > "$FIX/probe.log"; : > "$FIX/down.log"; : > "$FIX/agent.log"; : > "$FIX/trace.log"
   rm -f "$TMP/ledger.jsonl" "$TMP/history.jsonl"
   printf 'INSTANCE=proton-2\nFWMARK=0x2\nWG_ENDPOINT_IP=10.0.0.2\n' > "$TMP/state/proton-2.state"
   printf 'INSTANCE=proton-1\nFWMARK=0x1\nWG_ENDPOINT_IP=10.0.0.1\nWG_CONF=/x\n' > "$TMP/state/proton-1.state"
@@ -379,6 +404,90 @@ assert_eq "$(sed -n 1p "$FIX/mint.log" | grep -c -- '--skip-endpoints' || true)"
 assert_eq "$(sed -n 2p "$FIX/mint.log" | grep -c -- '--skip-endpoints 10.0.0.9' || true)" 1 "second mint skips the dead endpoint"
 assert_eq "$(grep -cE '^[0-9]+ 10\.0\.0\.9$' "$TMP/health/.no-handshake" || true)" 1 "the failure is noted once"
 assert_eq "$(ledger_count gate)" 1 "the handshake failure wrote no ledger record"
+
+echo "an endpoint that completes the handshake but carries no traffic is skipped too"
+# A Proton Ultra server holds a session in a jail when the certificate lacks the
+# account's "vpn-ultra" group (December 2026): the handshake completes and every
+# flow is dropped, so the egress probe fails with a TLS EOF. That failure is no
+# verdict either, and nothing else remembered it, so the draw handed one Ultra
+# server back about 320 times on 2026-12-19, and that day's rotations spent all
+# 14 attempts on it.
+reset
+echo 10.0.0.9 > "$FIX/noegress.eps"
+printf '10.0.0.9\n10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|discord.com=clean|youtube=clean\n' > "$FIX/probe.queue"
+run_rotation
+assert_eq "$RC" "0" "rotation succeeded on the second candidate"
+assert_eq "$(out_has 'egress probe failed')" y "the endpoint failed the egress probe"
+assert_eq "$(out_has 'attempt 2 (verdict 1/5)')" y "the failure consumed no verdict attempt"
+assert_eq "$(sed -n 2p "$FIX/mint.log" | grep -c -- '--skip-endpoints 10.0.0.9' || true)" 1 \
+  "second mint skips the endpoint that carried no traffic"
+assert_eq "$(grep -cE '^[0-9]+ 10\.0\.0\.9$' "$TMP/health/.no-handshake" || true)" 1 "the failure is noted once"
+assert_eq "$(ledger_count gate)" 1 "the egress failure wrote no ledger record"
+
+echo "a candidate the agent reports jailed is skipped before the egress probe"
+# Proton's Ultra servers hard-jail a session whose certificate lacks the
+# account's groups (agent code 86151). Asking the agent turns a 12 s egress
+# timeout into a 2 s answer with the reason, and the endpoint is skipped like
+# one that gave no handshake.
+reset
+echo 10.0.0.9 > "$FIX/jailed.eps"
+printf '10.0.0.9\n10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|discord.com=clean|youtube=clean\n' > "$FIX/probe.queue"
+run_rotation
+assert_eq "$RC" "0" "rotation succeeded on the second candidate"
+assert_eq "$(out_has 'agent: state=hard-jailed code=86151 final desc=Not allowed to log on this server — discarding')" y \
+  "the jail and its reason are logged"
+assert_eq "$(grep -c '10\.0\.0\.9' "$FIX/trace.log" || true)" 0 "the jailed candidate never reached the egress probe"
+assert_eq "$(out_has 'attempt 2 (verdict 1/5)')" y "the jail consumed no verdict attempt"
+assert_eq "$(sed -n 2p "$FIX/mint.log" | grep -c -- '--skip-endpoints 10.0.0.9' || true)" 1 "second mint skips it"
+assert_eq "$(grep -cE '^[0-9]+ 10\.0\.0\.9$' "$TMP/health/.no-handshake" || true)" 1 "the skip is noted once"
+assert_eq "$(ledger_count gate)" 1 "the jail wrote no ledger record"
+
+echo "an agent that gives no answer leaves the decision to the egress probe"
+reset
+echo 10.0.0.4 > "$FIX/agenterr.eps"
+printf '10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|discord.com=clean|youtube=clean\n' > "$FIX/probe.queue"
+run_rotation
+assert_eq "$RC" "0" "promoted"
+assert_eq "$(out_has 'agent check gave no answer (error: timeout, rc=2); the egress probe decides')" y "the error is logged"
+assert_eq "$(grep -c '10\.0\.0\.4' "$FIX/trace.log" || true)" 1 "the egress probe ran"
+[[ -e "$TMP/health/.no-handshake" ]] && r=present || r=absent
+assert_eq "$r" absent "an agent error skips nothing"
+
+echo "an agent that crashes with status 1 is an error, not a jail"
+# Exit status 1 alone is not a jail answer. A missing module or a traceback
+# must not put a healthy server on the skip list every slot shares.
+reset
+echo 10.0.0.4 > "$FIX/agentcrash.eps"
+printf '10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|discord.com=clean|youtube=clean\n' > "$FIX/probe.queue"
+run_rotation
+assert_eq "$RC" "0" "promoted"
+assert_eq "$(out_has 'agent check gave no answer (Traceback (most recent call last):, rc=1); the egress probe decides')" y \
+  "logged as an error with its first line"
+assert_eq "$(grep -c '10\.0\.0\.4' "$FIX/trace.log" || true)" 1 "the egress probe ran"
+[[ -e "$TMP/health/.no-handshake" ]] && r=present || r=absent
+assert_eq "$r" absent "nothing is skip-listed"
+
+echo "the certificate is presented in staging and again on the promoted tunnel"
+reset
+printf '10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|discord.com=clean|youtube=clean\n' > "$FIX/probe.queue"
+run_rotation
+assert_eq "$RC" "0" "promoted"
+assert_eq "$(grep -cxF 'ns-proton-1-s --slot proton-1 --domain x.invalid' "$FIX/agent.log")" 1 \
+  "staging presents the slot's certificate with the server's domain"
+assert_eq "$(grep -cxF 'ns-proton-1 --slot proton-1 --domain x.invalid' "$FIX/agent.log")" 1 \
+  "the live tunnel presents it after promotion"
+assert_eq "$(out_has 'agent: state=connected')" y "the answer is logged"
+# The live presentation follows vpnns-up.sh, which has already put the slot
+# back in service; it does not gate clients. It must follow the bring-up, or
+# there would be no live session to present to.
+up_ln=$(grep -n '"$BIN"/vpnns-up.sh "$SLOT" "$good_conf"' "$ROOT/etc/proteus/bin/rotate-slot.sh" | head -n1 | cut -d: -f1)
+agent_ln=$(grep -n 'agent_present "ns-\$SLOT"' "$ROOT/etc/proteus/bin/rotate-slot.sh" | head -n1 | cut -d: -f1)
+assert_eq "$(( ${up_ln:-999999} < ${agent_ln:-0} ? 1 : 0 ))" 1 "the live presentation follows the promoted bring-up"
 
 echo "the skip list is shared, expires, and is pruned"
 reset

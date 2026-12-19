@@ -5,9 +5,18 @@ per-slot key pool).
 
 Each slot (proton-1..N, dns-6) owns ONE persistent WireGuard key, registered
 with Proton exactly once and stored under KEYS_DIR/<slot>.ed25519. Rotation
-changes only the SERVER: we reuse the slot's key and write a fresh config
-pointing at a newly-picked exit. We never re-POST an already-registered key —
-Proton rejects that with HTTP 409 "fingerprint conflict".
+changes only the SERVER: it reuses the slot's key and writes a fresh config
+pointing at a newly-picked exit. proton-mint never re-registers an
+already-registered key — Proton rejects that with HTTP 409 "fingerprint
+conflict". A RENEWAL of the same key is allowed: proton-mint sends the
+registration body again with "Renew": true, which is what "Extend" on
+account.protonvpn.com sends (see cert_logic.py).
+
+Certificates carry the account's entitlements (groups such as "vpn-ultra") as
+they stood when the certificate was issued, and Proton's Ultra servers check
+them. Once a day a slot mint saves each slot's current certificate to
+KEYS_DIR/<slot>.cert.pem, where proton-agent reads it, and renews any
+certificate that lacks one of the account's groups or expires within 30 days.
 
 Why persistent, not session mode: Proton's default (session) certificate binds
 ONE active key per login session. proteus runs 5+1 concurrent tunnels; sharing
@@ -29,13 +38,19 @@ Usage:
               [--out-dir /etc/proteus/wg/proton/auto]
   proton-mint --slot proton-1 --force-new-key   # regenerate + re-register
   proton-mint --list                            # list persistent devices
+  proton-mint --sync-certs                      # save every slot's certificate, renew stale ones
+  proton-mint --renew-cert --slot proton-1      # renew one slot's certificate (same key)
   proton-mint --refresh-app-version             # update the app version from versions.yml
 
 Exit codes:
-  0 success (config path on stdout)   1 not authenticated (run proton-bootstrap)
-  2 no suitable server                3 register/cert failed
-  4 mint lock timeout                 5 app version retired and no newer version found;
-                                        with --refresh-app-version: versions.yml unreadable
+  0 success (config path on stdout)
+  1 not authenticated (run proton-bootstrap)
+  2 no suitable server; with --renew-cert: no --slot with a registered key
+  3 register/cert failed; with --sync-certs: a slot has no usable certificate
+    or a needed renewal failed; with --renew-cert: the slot was not renewed
+  4 mint lock timeout
+  5 app version retired and no newer version found; with --refresh-app-version:
+    versions.yml unreadable
 """
 from __future__ import annotations
 
@@ -53,6 +68,7 @@ from pathlib import Path
 
 from serverlist_cache import repair as repair_serverlist_cache
 import app_version
+import cert_logic
 import ledger
 import mint_logic
 
@@ -60,10 +76,25 @@ MINT_LOCK_PATH = "/run/proteus-mint.lock"
 MINT_LOCK_TIMEOUT_S = 120
 KEYS_DIR = "/etc/proteus/wg/proton/keys"
 # Persistent certificate lifetime. Proton allows up to 365 days for persistent
-# devices; we mint at the max so cert refresh is a once-a-year concern handled
-# by --force-new-key (which registers a fresh key — the only way, since an
-# already-registered key can't be re-certified: HTTP 409).
+# devices, and proton-mint asks for the maximum. The daily certificate check renews a certificate
+# (same key, "Renew": true) 30 days before it expires, so --force-new-key, which
+# registers a new key and a new device, is no longer needed for that.
 CERT_DURATION_MIN = 525600  # 365 days
+# Once a day a slot mint compares the certificates with the account (see the
+# module docstring). PROTEUS_CERT_CHECK_S changes the interval; 0 turns the
+# check off. A slot whose certificate file is missing is synced on its next
+# mint once MISSING_CERT_RETRY_S (or the interval, if that is shorter) has
+# passed since the last check, unless the check is off.
+CERT_CHECK_STAMP = "/etc/proteus/state/proton-certs.checked"
+DEFAULT_CERT_CHECK_S = 86400
+# A slot whose certificate file is missing is synced on its next mint, but not
+# more than once in this many seconds, so a file that cannot be written does
+# not cost every mint a full sync.
+MISSING_CERT_RETRY_S = 3600
+# This file records each renewal that failed or that succeeded without removing
+# its reason, so that cert_logic can hold back a repeat (see
+# cert_logic.RENEW_RETRY_S and cert_logic.FAILED_RETRY_S).
+CERT_HISTORY = "/etc/proteus/state/proton-certs.json"
 
 
 def acquire_mint_lock(path: str = MINT_LOCK_PATH, timeout_s: int = MINT_LOCK_TIMEOUT_S):
@@ -161,6 +192,106 @@ def _markerfile(slot: str) -> Path:
     return Path(KEYS_DIR) / f"{slot}.registered"
 
 
+def _certfile(slot: str) -> Path:
+    return Path(KEYS_DIR) / f"{slot}.cert.pem"
+
+
+def save_cert(slot: str, pem: str) -> bool:
+    """Write the slot's certificate for proton-agent, atomically and mode 0600.
+    Returns True when the content changed."""
+    path = _certfile(slot)
+    data = pem if pem.endswith("\n") else pem + "\n"
+    try:
+        if path.read_text() == data:
+            return False
+    except OSError:
+        pass
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, data.encode())
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+    return True
+
+
+def _key_slots() -> list[str]:
+    """Every slot that has a registered key, sorted."""
+    return sorted(p.name[: -len(".ed25519")] for p in Path(KEYS_DIR).glob("*.ed25519"))
+
+
+def _slot_public_key_pem(slot: str) -> str:
+    return KeyHandler(base64.b64decode(_keyfile(slot).read_text().strip())).ed25519_pk_pem
+
+
+def cert_check_interval() -> int:
+    try:
+        return max(0, int(os.environ.get("PROTEUS_CERT_CHECK_S", DEFAULT_CERT_CHECK_S)))
+    except ValueError:
+        return DEFAULT_CERT_CHECK_S
+
+
+def cert_check_due(slot: str, now: float | None = None) -> bool:
+    interval = cert_check_interval()
+    if interval == 0:
+        return False
+    now = now if now is not None else time.time()
+    try:
+        age = now - os.stat(CERT_CHECK_STAMP).st_mtime
+    except OSError:
+        return True
+    if _keyfile(slot).exists() and not _certfile(slot).exists():
+        return age >= min(interval, MISSING_CERT_RETRY_S)
+    return age >= interval
+
+
+def _load_cert_history() -> dict:
+    try:
+        h = json.loads(Path(CERT_HISTORY).read_text())
+        return h if isinstance(h, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_cert_history(h: dict) -> None:
+    path = Path(CERT_HISTORY)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(h, sort_keys=True) + "\n")
+        os.replace(tmp, path)
+    except OSError as e:
+        print(f"could not save {path}: {e}", file=sys.stderr)
+
+
+async def do_sync_certs(session, *, renew: bool, force_slot: str | None = None) -> dict:
+    """Save every slot's current certificate and renew stale ones (see
+    cert_logic.sync, whose result this returns). With renew false only
+    force_slot is renewed. Raises app_version.Retired on a retired app
+    version."""
+    async def request(path, body=None):
+        try:
+            if body is None:
+                return await rest_api_request(session, path)
+            return await rest_api_request(session, path, jsondata=body)
+        except Exception as e:
+            if app_version.is_retired(e):
+                raise app_version.Retired(str(e)) from e
+            raise
+
+    history = _load_cert_history()
+    before = json.dumps(history, sort_keys=True)
+    try:
+        return await cert_logic.sync(
+            request, slots=_key_slots(), public_key_pem=_slot_public_key_pem, save_cert=save_cert,
+            log=lambda m: print(m, file=sys.stderr), renew=renew, now=int(time.time()),
+            duration_min=CERT_DURATION_MIN, force_slot=force_slot,
+            is_fatal=lambda e: isinstance(e, app_version.Retired), history=history)
+    finally:
+        if json.dumps(history, sort_keys=True) != before:
+            _save_cert_history(history)
+
+
 async def do_list(session) -> int:
     """Print a summary of the account's persistent devices."""
     try:
@@ -232,9 +363,43 @@ async def run(args: argparse.Namespace, version: str) -> int:
     if args.list:
         return await do_list(session)
 
+    if args.sync_certs or args.renew_cert:
+        if args.renew_cert and not (args.slot and _keyfile(args.slot).exists()):
+            print("--renew-cert needs --slot naming a slot with a registered key", file=sys.stderr)
+            return 2
+        try:
+            # --renew-cert renews its slot only; --sync-certs renews every stale one.
+            res = await do_sync_certs(session, renew=not args.renew_cert,
+                                      force_slot=args.slot if args.renew_cert else None)
+        except app_version.Retired:
+            raise
+        except Exception as e:
+            print(f"certificate sync failed: {e}", file=sys.stderr)
+            return 3
+        if args.renew_cert:
+            return 0 if (args.slot in res["renewed"] and args.slot not in res["problems"]) else 3
+        Path(CERT_CHECK_STAMP).touch()
+        return 3 if (res["problems"] or res["renew_failed"]) else 0
+
     if not args.slot:
         print("--slot is required (or use --list)", file=sys.stderr)
         return 2
+
+    # The daily certificate check runs as part of a mint, and a failure in it
+    # must never fail the mint. So any error except a retired app version (which
+    # the retry in app_version.run_with_refresh handles) is logged and ignored.
+    if cert_check_due(args.slot):
+        try:
+            await do_sync_certs(session, renew=True)
+        except app_version.Retired:
+            raise
+        except Exception as e:
+            print(f"certificate check failed: {e}", file=sys.stderr)
+        finally:
+            try:
+                Path(CERT_CHECK_STAMP).touch()
+            except OSError:
+                pass
 
     try:
         sl = await session.fetch_server_list()
@@ -331,6 +496,11 @@ async def run(args: argparse.Namespace, version: str) -> int:
         os.chmod(keyfile, 0o600)
         _markerfile(args.slot).write_text(json.dumps(marker) + "\n")
         os.chmod(_markerfile(args.slot), 0o600)
+        if resp.get("Certificate"):
+            try:
+                save_cert(args.slot, resp["Certificate"])
+            except OSError as e:
+                print(f"could not save the certificate for {args.slot}: {e}", file=sys.stderr)
         print(f"# registered persistent device {device_name} "
               f"serial={marker['serial']} expires={marker['expiration']}", file=sys.stderr)
 
@@ -374,8 +544,15 @@ def main() -> int:
     p.add_argument("--out-dir", default="/etc/proteus/wg/proton/auto")
     p.add_argument("--device-name", default=None)
     p.add_argument("--force-new-key", action="store_true",
-                   help="regenerate + re-register this slot's key (cert refresh)")
+                   help="generate and register a new key for this slot (for a revoked "
+                        "or lost key or a new NetShield level; --renew-cert renews a "
+                        "certificate with the same key)")
     p.add_argument("--list", action="store_true", help="list persistent devices and exit")
+    p.add_argument("--sync-certs", action="store_true",
+                   help="save every slot's current certificate for proton-agent, renew any that "
+                        "lacks an account group or expires within 30 days, and exit")
+    p.add_argument("--renew-cert", action="store_true",
+                   help="renew the --slot's certificate (same key) and exit")
     p.add_argument("--refresh-app-version", action="store_true",
                    help="read the newest Proton app version from versions.yml (through a live "
                         "slot), update the cache when newer, and exit")
@@ -389,7 +566,7 @@ def main() -> int:
     p.add_argument("--exclude-endpoints", default="",
                    help="comma-separated entry IPs held by this slot and its siblings")
     p.add_argument("--skip-endpoints", default="",
-                   help="comma-separated entry IPs that gave no handshake recently")
+                   help="comma-separated entry IPs that gave no working tunnel recently")
     p.add_argument("--attempt", type=int, default=1, help="verdict-attempt number (odd attempts explore)")
     p.add_argument("--pool-target", type=int, default=20)
     p.add_argument("--explore", type=float, default=0.5)
@@ -423,7 +600,7 @@ def main() -> int:
     # A retired version can delete the login before any call answers 5003, so
     # a mint also checks versions.yml once a day; see app_version.daily_check.
     version = app_version.effective()
-    if args.slot and not args.list:
+    if args.slot and not (args.list or args.sync_certs or args.renew_cert):
         version = app_version.daily_check(version, log)
     # A 5003 (retired app version) refreshes the version from versions.yml and
     # retries once with a new session; see app_version.py.

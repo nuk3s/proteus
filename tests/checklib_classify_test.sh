@@ -114,7 +114,9 @@ assert_eq "$(result_class 'PASS custom:a.invalid')" "custom:a.invalid clean" "PA
 assert_eq "$(result_class 'BLOCK custom:a.invalid cf-challenge')" "custom:a.invalid challenge" "cf-challenge -> challenge"
 assert_eq "$(result_class 'BLOCK custom:a.invalid cf-1020')" "custom:a.invalid block-1020" "cf-1020 -> block-1020"
 assert_eq "$(result_class 'BLOCK custom:a.invalid http=403')" "custom:a.invalid block" "generic block -> block"
-assert_eq "$(result_class 'ERROR custom:a.invalid transport-fail')" "custom:a.invalid error" "ERROR -> error"
+assert_eq "$(result_class 'ERROR custom:a.invalid transport-fail')" "custom:a.invalid transport" \
+  "a lost socket -> transport, not error: it says nothing about the exit"
+assert_eq "$(result_class 'ERROR custom:a.invalid http=404 (expected [23][0-9][0-9])')" "custom:a.invalid error" "ERROR -> error"
 assert_eq "$(result_class 'SKIP cf:a.invalid not-cloudflare')" "cf:a.invalid skip" "SKIP -> skip"
 
 summary

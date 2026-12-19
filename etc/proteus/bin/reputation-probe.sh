@@ -165,12 +165,33 @@ done < <(cf_canaries)
 # file — a bad custom list can never stop a rotation. A custom check passes on
 # any 2xx/3xx that isn't a block page; the optional "body" field turns it into
 # a content assertion (streaming sites answer 200 from exits they won't serve).
+#
+# The cf ok rule reaches the advisory checks too. While cf ok is required
+# (CF_TIER=mandatory), a Cloudflare 1xxx error page (cf-1005, cf-1020, cf-1xxx)
+# on an advisory check fails the exit like a canary's block: the site refused
+# this exit outright, and the slot's clients would meet the same page. On
+# 2026-12-11 an advisory check answered 1005, Cloudflare's error for a ban on
+# the exit's whole autonomous system (ASN), and the exit was promoted anyway,
+# so clients of that tunnel met the block page. Everything else an advisory
+# check can answer (a managed challenge, a plain 403, an error) stays advisory.
+# When the ledger shows a check's site blocking every exit, the blocks reflect
+# the site's policy, so the check is set aside and cannot wedge rotation. These
+# rows go in cfok_results and join the mandatory list after BASELINE, which
+# leaves the cf ok standard out.
+cfok_results=(); cfok_notes=()
 while IFS=$'\t' read -r c_tier c_url c_body; do
     [ -n "$c_url" ] || continue
     c_host=$(cf_host "$c_url")
     r=$(probe "custom:${c_host:0:40}" "$c_url" '[23][0-9][0-9]' "${c_body:-}")
     if [ "$c_tier" = "mandatory" ]; then
         mandatory_results+=( "$r" )
+    elif [[ "$CF_TIER" == "mandatory" && "$r" == "BLOCK "*" cf-1"* ]]; then
+        if cf_check_quarantined "custom:${c_host:0:40}"; then
+            advisory_results+=( "$r" )
+            cfok_notes+=( "NOTE custom:${c_host:0:40} ${r##* } not counted: the site blocks every exit" )
+        else
+            cfok_results+=( "$r" )
+        fi
     else
         advisory_results+=( "$r" )
     fi
@@ -185,6 +206,23 @@ count() {
     done
     echo "$n"
 }
+
+# BASELINE: the verdict the non-canary mandatory set would give on its own.
+# Informational: the rotation log shows whether an exit failed on the cf ok
+# standard (the canaries and the advisory checks' Cloudflare blocks) alone.
+# Nothing promotes on it.
+baseline_results=()
+for r in "${mandatory_results[@]}"; do
+    [[ "$r" == *" cf:"* ]] || baseline_results+=( "$r" )
+done
+b_pass=$(count PASS "${baseline_results[@]}")
+b_block=$(count BLOCK "${baseline_results[@]}")
+b_error=$(count ERROR "${baseline_results[@]}")
+baseline=PASS
+if (( b_block > 0 || b_error >= MAX_MANDATORY_ERRORS || b_pass < MIN_MANDATORY_PASS )); then
+    baseline=FAIL
+fi
+mandatory_results+=( "${cfok_results[@]}" )
 
 echo "--- mandatory ---"
 for r in "${mandatory_results[@]}"; do echo "$r"; done
@@ -211,22 +249,8 @@ done
 
 echo "--- advisory ---"
 for r in "${advisory_results[@]}"; do echo "$r"; done
+for r in "${cfok_notes[@]}"; do echo "$r"; done
 a_block=$(count BLOCK "${advisory_results[@]}")
-
-# BASELINE: the verdict the non-canary mandatory set would give on its own.
-# Informational: the rotation log shows whether an exit failed on the canaries
-# alone. Nothing promotes on it.
-baseline_results=()
-for r in "${mandatory_results[@]}"; do
-    [[ "$r" == *" cf:"* ]] || baseline_results+=( "$r" )
-done
-b_pass=$(count PASS "${baseline_results[@]}")
-b_block=$(count BLOCK "${baseline_results[@]}")
-b_error=$(count ERROR "${baseline_results[@]}")
-baseline=PASS
-if (( b_block > 0 || b_error >= MAX_MANDATORY_ERRORS || b_pass < MIN_MANDATORY_PASS )); then
-    baseline=FAIL
-fi
 
 # Machine-readable trailer for rotate-slot.sh (ledger and the promotion
 # verdict). One CANARY line per canary ("CANARY <host> <class>", with a fourth

@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/gateway-transparent%20L3-E0883C?style=flat-square&labelColor=1B1815">
   <img src="https://img.shields.io/badge/tunnels-Proton%20WireGuard-D7A55F?style=flat-square&labelColor=1B1815">
   <img src="https://img.shields.io/badge/OS-Debian%2013-7E7A46?style=flat-square&labelColor=1B1815">
-  <img src="https://img.shields.io/badge/tests-2128%20passing-7E8A4E?style=flat-square&labelColor=1B1815">
+  <img src="https://img.shields.io/badge/tests-2239%20passing-7E8A4E?style=flat-square&labelColor=1B1815">
   <img src="https://img.shields.io/badge/deps-bash%20%2B%20python3-8F8A7A?style=flat-square&labelColor=1B1815">
 </p>
 
@@ -70,7 +70,8 @@ pass before it is allowed to serve traffic.
 Health checks are the interesting part. A candidate exit is probed in a throwaway tunnel *before*
 promotion, and a check can assert on page content rather than just an HTTP status — which is the
 only way to catch a streaming service that answers `200` from an exit it will not actually serve
-video to. Mandatory checks reject the exit; advisory ones are recorded and don't gate.
+video to. Mandatory checks reject the exit, and advisory ones are only recorded, with one
+exception: a Cloudflare block page on any check flags the exit under the cf ok rule below.
 
 <p align="center">
   <img src="docs/ui-login.png" alt="Proteus login" width="620">
@@ -102,6 +103,18 @@ The setting is "Require cf ok" under Quality gates (`PROTEUS_CF_TIER`). It is on
   Two flags in a row start a rotation, at most one per tunnel per hour.
 - If no tunnel is cf ok, new clients still get a tunnel and the panel shows a banner. A flagged
   exit is better than no connection.
+- The rule also covers the operator's own health checks, whether advisory or mandatory. When the
+  site behind one of those checks answers with a Cloudflare error page, the exit counts as
+  flagged, exactly as for a canary. Error 1005 means that the site has banned the exit's whole
+  network, and error 1020 means that one of the site's own firewall rules blocked the request.
+  Any other answer is judged by the check's own tier, so on an advisory check a managed challenge
+  (a Cloudflare check page that a normal browser passes on its own) or a plain 403 is only
+  recorded. When a check's site has blocked every exit through Cloudflare, with at least 8
+  different exits blocked in 24 hours and none let through, the cf ok rule ignores that check,
+  because no rotation could find an exit that passes it. If a check's site has let fewer exits
+  through in the last 24 hours than there are tunnels, a tunnel that the site blocks stays
+  flagged, but the live rotation that the block would start is held back until enough exits get
+  through again, as it is for a canary.
 
 Set it to `advisory` and the canaries still run and the badges still show, but nothing acts on
 them. Use that while you tune your own canary list, or if your exits cannot meet the standard.

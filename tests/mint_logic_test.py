@@ -325,10 +325,11 @@ def test_cf_mint_inputs_any_other_tier_is_advisory():
     assert hosts == [] and banned == {"10.110"}
 
 
-# --- endpoints that gave no handshake ---------------------------------------
-# A handshake failure is not a verdict, so it leaves no ledger record and the
-# draw would return the same dead server again: on 2026-12-03 one endpoint
-# took 59 of 119 staging attempts. rotate-slot.sh passes the recent failures.
+# --- endpoints that gave no working tunnel ----------------------------------
+# A missing handshake, or a handshake that carries no traffic, is not a
+# verdict, so it leaves no ledger record and the draw would return the same
+# dead server again: on 2026-12-03 one endpoint took 59 of 119 staging
+# attempts. rotate-slot.sh passes the recent failures.
 
 def test_without_skipped_drops_the_listed_endpoints():
     log = []

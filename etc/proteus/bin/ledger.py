@@ -340,6 +340,61 @@ def quarantined(records, host: str, now: int, min_exits: int = 8) -> bool:
     return seen >= min_exits and clean == 0
 
 
+def is_cf_block(v) -> bool:
+    """A Cloudflare 1xxx error page (block-1005, block-1020, block-1xxx). A
+    managed challenge is not one: a browser passes it."""
+    return str(v).startswith("block-1")
+
+
+def per_check_cf(records, label: str, now: int, window_s: int = 86400) -> tuple[int, int]:
+    """(distinct exits seen, distinct exits with no Cloudflare block) for one
+    custom check in the window. The cf ok rule counts a check's Cloudflare
+    block against the exit, so this is the custom-check counterpart of
+    per_canary. Transport and skip say nothing about the exit and are ignored,
+    and every other class (clean, a challenge, a plain 403, an error) means
+    Cloudflare let that exit through."""
+    seen, spared = set(), set()
+    for r in records:
+        if r.get("source") not in ("gate", "live"):
+            continue
+        if now - _ts(r) > window_s:
+            continue
+        checks = r.get("checks")
+        ip = r.get("exit_ip")
+        if not isinstance(checks, dict) or not ip:
+            continue
+        v = checks.get(label)
+        if v is None or v in ("transport", "skip"):
+            continue
+        seen.add(ip)
+        if not is_cf_block(v):
+            spared.add(ip)
+    return len(seen), len(spared)
+
+
+def check_quarantined(records, label: str, now: int, min_exits: int = 8) -> bool:
+    """The check's site blocks every exit through Cloudflare (a whole-VPN rule,
+    say), so its blocks are the site's policy and not a verdict on one exit.
+    Counting them would flag every tunnel and fail every candidate, so the cf ok
+    rule sets the check aside, the same way it quarantines a canary."""
+    seen, spared = per_check_cf(records, label, now)
+    return seen >= min_exits and spared == 0
+
+
+def check_attainable(records, label: str, now: int, slots: int, min_records: int = 10) -> bool:
+    """At least `slots` distinct exits got through the check's site without a
+    Cloudflare block in 24 h, or the ledger is too thin to judge (fewer than
+    min_records gate records of the check in 24 h). This is the custom-check
+    counterpart of attainable. When a site spares too few exits for every slot
+    to hold one, most live rotations on its block would fail every candidate, so
+    the live check holds the rotation, as it does for a canary."""
+    gate_24h = [r for r in records if r.get("source") == "gate" and now - _ts(r) <= 86400
+                and isinstance(r.get("checks"), dict) and label in r["checks"]]
+    if len(gate_24h) < min_records:
+        return True
+    return per_check_cf(records, label, now)[1] >= max(1, slots)
+
+
 def active_hosts(records, hosts, now: int, min_exits: int = 8) -> list:
     return [h for h in hosts if not quarantined(records, h, now, min_exits)]
 
@@ -481,12 +536,15 @@ def main(argv=None) -> int:
 
         q = sub.add_parser("quarantined")
         q.add_argument("--path", default=DEFAULT_PATH)
-        q.add_argument("--host", required=True)
+        # A canary (--host) or a custom check by its ledger label (--check).
+        q.add_argument("--host", default="")
+        q.add_argument("--check", default="")
         q.add_argument("--min-exits", type=int, default=8)
 
         t = sub.add_parser("attainable")
         t.add_argument("--path", default=DEFAULT_PATH)
         t.add_argument("--hosts", default="")
+        t.add_argument("--check", default="")
         t.add_argument("--slots", type=int, default=1)
 
         s = sub.add_parser("status")
@@ -528,8 +586,19 @@ def main(argv=None) -> int:
         recs = load(args.path)
         hosts = [h.strip() for h in (getattr(args, "hosts", "") or "").split(",") if h.strip()]
         if args.cmd == "quarantined":
+            # Exit 2, not argparse's SystemExit: 0 and 1 are answers.
+            if bool(args.host) == bool(args.check):
+                print("ledger.py: quarantined needs exactly one of --host and --check", file=sys.stderr)
+                return 2
+            if args.check:
+                return 0 if check_quarantined(recs, args.check, now, args.min_exits) else 1
             return 0 if quarantined(recs, args.host, now, args.min_exits) else 1
         if args.cmd == "attainable":
+            if args.check:
+                if hosts:
+                    print("ledger.py: attainable takes --hosts or --check, not both", file=sys.stderr)
+                    return 2
+                return 0 if check_attainable(recs, args.check, now, args.slots) else 1
             return 0 if attainable(recs, hosts, now, args.slots) else 1
         if args.cmd == "status":
             print(json.dumps(status(recs, hosts, now, args.slots, args.target, args.min_exits)))

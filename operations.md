@@ -219,6 +219,51 @@ sudo curl -s -X POST https://vpn-api.proton.me/auth/v4/info \
     -d '{"Username":"no-such-user"}' | grep -o '"Code":[0-9]*'
 ```
 
+## Proton certificates and the local agent (Ultra servers)
+
+Each slot's WireGuard key has a persistent certificate from Proton, and Proton writes the account's entitlements into the certificate when it issues it. The entitlements include a list of groups, such as `vpn-paid` and `vpn-ultra`. A certificate does not change when the account does, so a certificate issued before the account gained a group does not carry that group until the certificate is renewed.
+
+Proton's Ultra servers need `vpn-ultra`. They are a server class for the Visionary and Family plans, named like `US-CA-ULTRA#70`, with feature bit 64 set in the server list. They check the certificate through the local agent, a TLS service that every Proton server runs inside the tunnel at `10.2.0.1:65432`. Until a client presents a certificate there that carries the group, the server keeps the session "hard-jailed": the WireGuard handshake completes, a ping to `10.2.0.1` answers, and nothing reaches the internet. A TCP connection still seems to open, because Proton's VPN Accelerator, a server feature that accepts each TCP connection at the server and relays it, answers the connection and then closes it without forwarding anything, so curl reports `TLS connect error ... unexpected eof`. On the gateway where proteus was developed, all six certificates (one for each of the five slots and one for dns-6) had been issued on 2026-08-06 and lacked `vpn-ultra`, and that gateway logged about 2,600 rotation attempts on Ultra servers that failed this way between 2026-11-22 and 2026-12-19.
+
+Proteus keeps the certificates current and presents them to the servers in four ways:
+
+- Once a day, the first `proton-mint` run that mints a configuration for a slot (every rotation attempt runs one) also saves each slot's certificate to `/etc/proteus/wg/proton/keys/<slot>.cert.pem` and renews any certificate that lacks one of the account's groups or expires within 30 days. This daily check uses only a certificate that Proton issued for the slot's own key, so a stray device of the same name on the account is never saved or renewed in its place. A renewal keeps the key, so configs and live tunnels do not change. It is the same request as "Extend" on account.protonvpn.com, and it keeps the certificate's own NetShield and VPN Accelerator settings. When a renewal succeeds but the new certificate still lacks the group or still expires within 30 days, the check does not renew that certificate for the same reason again for seven days, unless the account's groups change. A renewal that fails outright is retried after 20 hours. The check records the time and the reason of both kinds of renewal in `/etc/proteus/state/proton-certs.json`.
+- A rotation first builds a staging tunnel, a trial tunnel to a candidate server that runs beside the live one. As soon as the staging tunnel completes its handshake, `rotate-slot.sh` runs `proton-agent`, the proteus command that presents a slot's certificate to the local agent and prints the state that the agent reports. When the local agent reports the candidate jailed, the rotation logs the reason code and adds the endpoint to the skip list in `/run/proteus-slot-health/.no-handshake`, which every slot's rotation avoids for six hours. The exit ledger, the file `/etc/proteus/state/exit-ledger.jsonl` that records the outcome of the checks on each exit, gets no record for that candidate. When `proton-agent` gives no usable answer, the rotation relies on the egress probe, which sends a request through the staging tunnel to Cloudflare's trace page at `https://1.1.1.1/cdn-cgi/trace`. After a promotion, `rotate-slot.sh` presents the certificate again on the live tunnel. By then `vpnns-up.sh` has already returned the slot to service, so client traffic can pass for the second or two before the presentation finishes, but the staging tunnel presented the same key's certificate to the same server moments earlier.
+- `rotate-dns.sh` presents dns-6's certificate after a swap. If the local agent on the new server reports the session jailed, `rotate-dns.sh` brings dns-6 back up on its previous configuration file, presents the certificate on that restored tunnel as well, and exits 1 without starting its one-hour cooldown, so the next run of `proteus-dns-latency.timer` (every 15 minutes) can rotate dns-6 again. Before the swap, `rotate-dns.sh` resolves the previous configuration to the real file, because after a boot dns-6's state file names the symlink `auto/dns-6.conf`, which the swap points at the new configuration.
+- `slot-warmup.sh` runs a pass every 10 seconds, and it presents a tunnel's certificate in four cases: for every tunnel with no recorded answer (all of them after a boot); for every slot that has failed two passes in a row (`PROTEUS_DEGRADED_AFTER`, the point at which the dispatcher stops giving the slot new clients, which comes before the five failures that rotate it); for dns-6 after two failed DNS probes in a row through it; and, on every fifth pass, for the next tunnel in turn, so that each of the six tunnels presents its certificate about every five minutes. It leaves a rotating slot alone, keeps the answer in `/run/proteus-slot-health/.agent-state.<tunnel>`, and logs it when it changes.
+
+Check and act by hand:
+
+```bash
+# Ask the server for one tunnel's session state (this also presents the certificate):
+sudo ip netns exec ns-proton-1 /etc/proteus/bin/proton-agent --slot proton-1
+# state=connected
+
+# Save every slot's certificate now, renewing any that is stale:
+sudo /etc/proteus/bin/proton-mint --sync-certs
+# certs: proton-1: serial=<serial> expires=<YYYY-MM-DD> groups=vpn-paid,vpn-ultra current
+
+# Renew one slot's certificate even though it is current (only that slot;
+# exit 3 if Proton returns no new certificate for its key):
+sudo /etc/proteus/bin/proton-mint --renew-cert --slot proton-1
+
+# Show the changes of agent state on every tunnel:
+journalctl -t slot-warmup | grep ' agent: '
+```
+
+`proton-agent` exits 0 when the local agent reports the session connected, 1 when the agent reports it jailed, and 2 for anything else, such as a missing certificate file, no answer from the agent, or a timeout. A Python program that crashes also exits with status 1, so the callers treat a server as jailed only when the status is 1 and the output starts with a `state=...jailed` line. `--sync-certs` exits 3 when a slot has no usable certificate or a needed renewal failed. A renewal made on the account page takes effect on the server only after `proton-mint --sync-certs` saves it and the next presentation shows it. `PROTEUS_CERT_CHECK_S` sets the interval of the daily certificate check in seconds (default 86400, and 0 turns the check off). `PROTEUS_AGENT_EVERY_N_PASSES` sets how many warmup passes separate one tunnel's turn to present its certificate from the next (default 5), and 0 turns off every presentation the warmup makes, including those after a boot and those for failing tunnels. Both go in `/etc/proteus/proteus-local.env`.
+
+The table lists the reason codes that matter here, with the names that Proton's open-source clients give them.
+
+| Code | Meaning | What helps |
+|---|---|---|
+| 86151 | `POLICY_VIOLATION_LOW_PLAN`, shown as "Not allowed to log on this server": the certificate lacks a group the server requires | `proton-mint --sync-certs`, which renews it |
+| 86101 | certificate expired | `proton-mint --renew-cert --slot <slot>` |
+| 86102, 86105 | certificate revoked, or a bad signature | a new key: `proton-mint --slot <slot> --force-new-key` |
+| 86103 | the key is in use on more than one session | wait; a rotation's staging tunnel uses the slot's key briefly |
+| 86104 | restricted server | another server; Proton's clients wait for the server to unblock |
+| 86110 to 86115 | too many sessions for the plan | close sessions on other devices |
+
 ## Add or replace a slot
 
 Rotation is automatic, but manual mint is occasionally needed:
@@ -436,7 +481,7 @@ Expect ≥80% of runs under 200ms TCP connect. If most are >2s, check `proteus-s
 Typical causes in order of likelihood:
 
 1. `@wg_peers` got flushed by an `nft -f` without a follow-up `repopulate-wg-peers.sh`. Run it.
-2. All five slots failed rotation in the same window. Check `journalctl -u 'proteus-rotate-slot@*'`. A failed rotation leaves the incumbent exit in place, so the old slots stay up. An auth error (401) needs `proton-bootstrap`; a 5003 that proton-mint could not resolve needs a newer app version (see "Retired Proton app version (HTTP 422 / 5003)"); Proton API 5xx errors pass with time. Every attempt ending in `no handshake in 20s` points to a full `@wg_peers`. Rotation lists each such endpoint in `/run/proteus-slot-health/.no-handshake` and skips it for six hours. After a failure on the gateway's side, delete that file, and the endpoints become eligible again at once.
+2. All five slots failed rotation in the same window. Check `journalctl -u 'proteus-rotate-slot@*'`. A failed rotation leaves the incumbent exit in place, so the old slots stay up. An auth error (401) needs `proton-bootstrap`; a 5003 that proton-mint could not resolve needs a newer app version (see "Retired Proton app version (HTTP 422 / 5003)"); Proton API 5xx errors pass with time. Every attempt ending in `no handshake in 20s` points to a full `@wg_peers`. Rotation lists each endpoint that gave no handshake, that completed a handshake but passed no traffic (`egress probe failed`), or that Proton's local agent reported jailed (`agent: state=...jailed`), in `/run/proteus-slot-health/.no-handshake`, and skips that endpoint for six hours. After a failure on the gateway's side, delete that file, and the endpoints become eligible again at once.
 3. Dispatcher crashed. `sudo systemctl status proteus-dispatcher`. `bypass` on the NFQUEUE rule means that with no dispatcher listening, a new flow's first packet goes on unmarked, and chain forward drops it at `unmarked-client-egress` (that rule's counter climbs while the dispatcher is down) — this is the safe behavior, not a bug.
 4. UniFi IPS rule dropping SSH / client traffic from upstream. Toggle it off at the controller to confirm. The VM is not at fault — don't blame the kill-switch without evidence of output-chain drops.
 

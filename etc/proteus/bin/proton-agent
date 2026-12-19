@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""proton-agent — present a tunnel's VPN certificate to Proton's local agent and
+print the session's state.
+
+Run it inside the tunnel's network namespace:
+
+    ip netns exec ns-proton-1 proton-agent --slot proton-1 [--domain node-us-1.protonvpn.net]
+
+It reads keys/<slot>.cert.pem (written by `proton-mint --sync-certs`) and the
+slot's private key keys/<slot>.ed25519, opens TLS to the agent at
+10.2.0.1:65432 with that certificate, asks for the status, and prints one line:
+
+    state=connected
+    state=hard-jailed code=86151 final desc=Not allowed to log on this server
+    error: <short reason>
+
+Exit codes: 0 connected, 1 jailed or hard-jailed, 2 anything else (missing
+files, no agent, a timeout, an unexpected reply). A 2 says nothing about the
+server, so callers fall back to their own traffic probes.
+
+Presenting the certificate is the point, not only reading the state: Proton's
+Ultra servers keep a session hard-jailed until they have seen a certificate that
+carries the account's "vpn-ultra" group, and plain WireGuard never shows it to
+them. One presentation unjails the session; it stays usable after the agent
+connection closes (tested 2026-12-19, 33 s). Rotation presents the certificate
+in staging and after a promotion, rotate-dns.sh presents it after a dns-6 swap
+or rollback, and slot-warmup.sh presents it for tunnels it has no answer for
+(after a boot), for tunnels that start failing, and for each tunnel in turn
+about every five minutes.
+
+The program converts the seed stored in keys/<slot>.ed25519 to PEM in memory and
+hands the PEM to OpenSSL through a memfd, an anonymous file that exists only in
+memory, so no PEM copy of the key is written to disk. The agent's server
+certificate is not verified. The connection runs inside the WireGuard tunnel to
+the same server, which already authenticated the peer, and the client sends
+nothing secret: the certificate is public, and TLS proves possession of the key
+without revealing it. Proton does not check the server name either; the
+physical domain is sent when the caller knows it.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import socket
+import ssl
+import sys
+import time
+from pathlib import Path
+
+# Exit status for any fault in this program. It is spelled out here, not taken
+# from agent_logic, because a failure to import agent_logic is one such fault.
+EXIT_ERROR = 2
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    import agent_logic  # noqa: E402
+except BaseException as _e:  # noqa: BLE001 — an import fault must not exit 1 ("jailed")
+    print(f"error: internal: cannot load agent_logic ({type(_e).__name__})")
+    sys.exit(EXIT_ERROR)
+
+DEFAULT_KEYS_DIR = "/etc/proteus/wg/proton/keys"
+
+
+def ssl_context(cert_path: str, key_pem: bytes) -> ssl.SSLContext:
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    fd = os.memfd_create("proteus-agent-key", os.MFD_CLOEXEC)
+    try:
+        os.write(fd, key_pem)
+        ctx.load_cert_chain(cert_path, f"/proc/self/fd/{fd}")
+    finally:
+        os.close(fd)
+    return ctx
+
+
+def query(host: str, port: int, domain: str | None, ctx: ssl.SSLContext,
+          timeout: float) -> dict | None:
+    """The first status message the agent sends, or None if none arrives
+    before the deadline. The agent sends a status on connect; the explicit
+    status-get covers an agent that waits to be asked. timeout bounds the
+    whole exchange: each blocking step (connect, TLS handshake, send, read)
+    gets only the time that is left."""
+    deadline = time.monotonic() + timeout
+
+    def left() -> float:
+        t = deadline - time.monotonic()
+        if t <= 0:
+            raise TimeoutError("deadline")
+        return t
+
+    with socket.create_connection((host, port), timeout=left()) as raw:
+        raw.settimeout(left())
+        with ctx.wrap_socket(raw, server_hostname=domain or None) as tls:
+            try:
+                tls.settimeout(left())
+                tls.sendall(agent_logic.encode_frame({"status-get": {}}))
+            except (OSError, TimeoutError):
+                # The agent may already have sent its status and closed; what it
+                # sent is still readable.
+                pass
+            buf = b""
+            while True:
+                t = deadline - time.monotonic()
+                # Past the deadline, still take what is already buffered.
+                tls.settimeout(t if t > 0 else 0.05)
+                try:
+                    chunk = tls.recv(65536)
+                except (socket.timeout, TimeoutError):
+                    return None
+                if not chunk:
+                    return None
+                msgs, buf = agent_logic.split_frames(buf + chunk)
+                for m in msgs:
+                    st = agent_logic.parse_status(m)
+                    if st is not None:
+                        return st
+                if t <= 0:
+                    return None
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description="Present a slot's certificate to Proton's local agent.")
+    p.add_argument("--slot", required=True, help="tunnel name, e.g. proton-1 or dns-6")
+    p.add_argument("--domain", default="", help="the server's physical domain (TLS server name)")
+    p.add_argument("--keys-dir", default=os.environ.get("PROTEUS_KEYS_DIR", DEFAULT_KEYS_DIR))
+    p.add_argument("--host", default="10.2.0.1")
+    p.add_argument("--port", type=int, default=65432)
+    p.add_argument("--timeout", type=float, default=6.0)
+    args = p.parse_args()
+
+    keys = Path(args.keys_dir)
+    cert = keys / f"{args.slot}.cert.pem"
+    keyfile = keys / f"{args.slot}.ed25519"
+    if not cert.is_file():
+        print(f"error: no certificate for {args.slot} (run proton-mint --sync-certs)")
+        return agent_logic.EXIT_ERROR
+    try:
+        key_pem = agent_logic.ed25519_key_pem(keyfile.read_text())
+    except (OSError, ValueError) as e:
+        print(f"error: cannot read the key for {args.slot}: {type(e).__name__}")
+        return agent_logic.EXIT_ERROR
+    try:
+        ctx = ssl_context(str(cert), key_pem)
+        status = query(args.host, args.port, args.domain, ctx, args.timeout)
+    except (socket.timeout, TimeoutError):
+        print("error: timeout")
+        return agent_logic.EXIT_ERROR
+    except ConnectionRefusedError:
+        print("error: connection refused")
+        return agent_logic.EXIT_ERROR
+    except ssl.SSLError as e:
+        print(f"error: tls: {agent_logic.clean(e.reason or type(e).__name__, 60)}")
+        return agent_logic.EXIT_ERROR
+    except (OSError, ValueError) as e:
+        print(f"error: {type(e).__name__}")
+        return agent_logic.EXIT_ERROR
+    if status is None:
+        print("error: no status from the agent")
+        return agent_logic.EXIT_ERROR
+    code, line = agent_logic.summarize(status)
+    print(line)
+    return code
+
+
+if __name__ == "__main__":
+    # An uncaught exception exits 1, which callers read as "jailed". Any fault
+    # in this program must exit 2 instead, because it says nothing about the
+    # server.
+    try:
+        rc = main()
+    except SystemExit:
+        raise
+    except BaseException as e:  # noqa: BLE001 — the exit code matters more than the type
+        print(f"error: internal: {type(e).__name__}")
+        rc = EXIT_ERROR
+    sys.exit(rc)

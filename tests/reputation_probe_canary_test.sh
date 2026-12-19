@@ -175,6 +175,75 @@ run
 assert_eq "$RC" "1" "custom mandatory 1020 fails"
 assert_eq "$(has 'BLOCK custom:blocked.invalid cf-1020')" y "named as a 1020 block"
 
+# The cf ok rule: an exit that a site behind Cloudflare refuses with a 1xxx
+# error page is not cf ok, whichever tier the operator gave the check. On
+# 2026-12-11 an advisory check on a forum answered 1005, Cloudflare's error for
+# a ban on the exit's whole autonomous system (ASN), and the exit was promoted
+# anyway, so clients behind that tunnel met the block page.
+echo "cf ok: a Cloudflare 1xxx block on an ADVISORY custom check fails the candidate"
+printf '{"checks":[{"url":"https://blocked.invalid/","tier":"advisory"}]}' > "$PROTEUS_CHECKS_FILE"
+fix blocked.invalid 403 cf 'error code: 1005'
+run
+assert_eq "$RC" "1" "an advisory 1005 fails the exit while cf ok is required"
+assert_eq "$(in_tier mandatory 'BLOCK custom:blocked.invalid cf-1005')" y "listed under mandatory, because it gates"
+assert_eq "$(in_tier advisory 'custom:blocked.invalid')" n "and not under advisory"
+assert_eq "$(has 'CHECK custom:blocked.invalid block-1005')" y "the CHECK trailer is unchanged"
+assert_eq "$(has 'BASELINE PASS')" y "BASELINE leaves the cf ok standard out, as it does the canaries"
+assert_eq "$(has 'VERDICT FAIL (mandatory block signals present)')" y "the verdict names a block"
+fix blocked.invalid 403 cf '<title>Attention Required! | Cloudflare</title>'
+run
+assert_eq "$RC" "1" "a 1xxx page with no code (Attention Required) fails it too"
+assert_eq "$(has 'BLOCK custom:blocked.invalid cf-1xxx')" y "named as a 1xxx block"
+
+echo "cf ok: other refusals on an advisory custom check still do not gate"
+fix blocked.invalid 403 nocf
+run
+assert_eq "$RC" "0" "a plain 403 from a site not on Cloudflare stays advisory"
+assert_eq "$(in_tier advisory 'BLOCK custom:blocked.invalid http=403')" y "reported under advisory"
+fix blocked.invalid 403 chal
+run
+assert_eq "$RC" "0" "a managed challenge stays advisory (a browser passes it)"
+fix blocked.invalid 404 cf
+run
+assert_eq "$RC" "0" "an error stays advisory"
+
+echo "cf ok not required (advisory tier): an advisory check's 1xxx block does not gate"
+fix blocked.invalid 403 cf 'error code: 1005'
+run PROTEUS_CF_TIER=advisory
+assert_eq "$RC" "0" "exit 0"
+assert_eq "$(in_tier advisory 'BLOCK custom:blocked.invalid cf-1005')" y "reported under advisory"
+
+echo "a lost socket on a custom check reaches the ledger as transport, as in the live check"
+printf '{"checks":[{"url":"https://blocked.invalid/","tier":"advisory"}]}' > "$PROTEUS_CHECKS_FILE"
+fix blocked.invalid 000 nocf
+run
+assert_eq "$(has 'CHECK custom:blocked.invalid transport')" y "CHECK trailer says transport"
+assert_eq "$(has 'CHECK custom:blocked.invalid error')" n "not error: an error would count as an exit the site let through"
+assert_eq "$(has 'ERROR custom:blocked.invalid transport-fail')" y "the result line is unchanged"
+
+echo "cf ok: a check whose site blocks every exit through Cloudflare is set aside"
+for i in 1 2 3 4 5 6 7 8; do
+  python3 "$ROOT/etc/proteus/bin/ledger.py" append --path "$PROTEUS_LEDGER_FILE" \
+    --exit-ip "10.9.7.$i" --entry-ip "10.8.7.$i" --slot proton-1 --source gate --verdict fail \
+    --checks "custom:blocked.invalid=block-1020"
+done
+fix blocked.invalid 403 cf 'error code: 1020'
+run
+assert_eq "$RC" "0" "a site-wide Cloudflare block on an advisory check cannot wedge rotation"
+assert_eq "$(in_tier advisory 'BLOCK custom:blocked.invalid cf-1020')" y "still probed and reported under advisory"
+assert_eq "$(has 'NOTE custom:blocked.invalid cf-1020 not counted: the site blocks every exit')" y \
+  "the set-aside block is reported"
+printf '{"checks":[{"url":"https://blocked.invalid/","tier":"mandatory"}]}' > "$PROTEUS_CHECKS_FILE"
+run
+assert_eq "$RC" "1" "a mandatory check still fails the exit: the operator chose that"
+rm -f "$PROTEUS_LEDGER_FILE"
+run PROTEUS_LEDGER_PY=/nonexistent/ledger.py
+assert_eq "$RC" "1" "a broken ledger tool never loosens a mandatory check"
+printf '{"checks":[{"url":"https://blocked.invalid/","tier":"advisory"}]}' > "$PROTEUS_CHECKS_FILE"
+run PROTEUS_LEDGER_PY=/nonexistent/ledger.py
+assert_eq "$RC" "0" "a broken ledger tool sets the advisory check aside instead of wedging rotation"
+rm -f "$PROTEUS_CHECKS_FILE"; fix blocked.invalid 200 cf
+
 echo "MIN_MANDATORY_PASS counts canaries alongside the built-ins"
 rm -f "$PROTEUS_CHECKS_FILE" "$PROTEUS_CANARIES_FILE"
 fix discord.com 200 cf; fix www.digitalocean.com 200 cf; fix www.patreon.com 200 cf

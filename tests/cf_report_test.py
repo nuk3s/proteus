@@ -83,7 +83,8 @@ def test_agreement_denominators_exclude_non_verdicts_and_inactive_canaries():
 
 def test_agreement_ignores_errors_skips_and_non_custom():
     recs = [rec(NOW, "a", checks={"custom:x.invalid": "error", "youtube": "block"}),
-            rec(NOW, "b", checks={"custom:x.invalid": "skip"})]
+            rec(NOW, "b", checks={"custom:x.invalid": "skip"}),
+            rec(NOW, "c", checks={"custom:x.invalid": "transport"})]
     assert cf_report.agreement(recs, H, H, NOW) == {}
 
 

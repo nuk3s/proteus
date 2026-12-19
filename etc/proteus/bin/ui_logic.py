@@ -121,15 +121,17 @@ KNOBS = {k.key: k for k in [
     Knob("PROTEUS_CF_TIER", "gates", "str", choices=("mandatory", "advisory"),
          applies="next rotation and next live check", kick="proteus-dispatcher.service",
          label="Require cf ok", unit="", default="mandatory",
-         help="mandatory (default): a tunnel must be cf ok. A candidate that fails a canary "
-              "is never promoted. A flagged tunnel gets no new clients and is replaced. "
+         help="mandatory (default): a tunnel must be cf ok. A candidate that fails a canary, "
+              "or that gets a Cloudflare block page (error 1xxx) from the site of any custom "
+              "health check, is never promoted. A flagged tunnel gets no new clients and is replaced. "
               "advisory: the canaries still run and the badges still show, but nothing acts on them."),
     Knob("PROTEUS_LIVECHECK", "gates", "str", choices=("on", "off"), applies="next warmup pass",
          label="Keep checking canaries after go-live", unit="", default="on",
-         help="Re-test live exits against the canaries and your mandatory checks about "
-              "every 15 minutes. With Require cf ok set to mandatory, a tunnel that fails a canary gets no new "
-              "clients at once, is re-checked at the next turn (about 4 minutes) and is rotated "
-              "if it fails again."),
+         help="Re-test live exits about every 15 minutes against the canaries and all custom "
+              "health checks. With Require cf ok set to mandatory, a tunnel that fails a canary, "
+              "or that gets a Cloudflare block page (error 1xxx) from the site of a custom health "
+              "check, gets no new clients at once, is re-checked at the next turn (about 4 minutes), "
+              "and is rotated if it fails again."),
     Knob("PROTEUS_LIVECHECK_FAILS", "gates", "int", 1, 10, applies="next warmup pass",
          label="Live-check failures before rotating", unit="fails", default="2",
          help="Consecutive failures of one check before the exit is rotated. In advisory a "

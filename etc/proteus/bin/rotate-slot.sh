@@ -76,8 +76,10 @@ LOG_TAG="rotate-${SLOT}"
 # shellcheck source=/dev/null
 [ -f "$LOCAL_ENV" ] && . "$LOCAL_ENV"
 # proton-mint reads PROTEUS_PROTON_VERSION_CHECK_S from its environment
-# (app_version.daily_check), and sourcing the file does not export it.
+# (app_version.daily_check), and sourcing the file does not export it. The same
+# holds for PROTEUS_CERT_CHECK_S, the interval of its certificate check.
 [ -n "${PROTEUS_PROTON_VERSION_CHECK_S:-}" ] && export PROTEUS_PROTON_VERSION_CHECK_S
+[ -n "${PROTEUS_CERT_CHECK_S:-}" ] && export PROTEUS_CERT_CHECK_S
 
 # shellcheck source=/dev/null
 . "$BIN/history.sh"
@@ -87,14 +89,22 @@ LOG_TAG="rotate-${SLOT}"
 MINT_POOL_TARGET="${PROTEUS_MINT_POOL_TARGET:-20}"
 MINT_EXPLORE="${PROTEUS_MINT_EXPLORE:-0.5}"
 MINT_REUSE_MIN_S="${PROTEUS_MINT_REUSE_MIN_S:-604800}"
-# An endpoint that gives no handshake is skipped by later mints for this long.
-# A handshake failure is not a verdict about the exit, so it writes no ledger
+# An endpoint that gives no working tunnel is skipped by later mints for this
+# long. That covers a missing handshake, a session that Proton's local agent
+# reports jailed, and a handshake that carries no traffic (the egress probe
+# fails). None of these is a verdict about the exit, so none writes a ledger
 # record, and without this list the draw kept returning the same dead server:
-# on 2026-12-03 one endpoint took 59 of 119 staging attempts. The list lives
-# in the health directory, so every slot's rotation reads it, and a reboot
-# clears it. 0 turns the list off.
+# on 2026-12-03 one endpoint took 59 of 119 staging attempts, and on 2026-12-19
+# one of Proton's Ultra servers, which completed the handshake and then jailed
+# the session because its certificate lacked the account's "vpn-ultra" group,
+# took about 320 staging attempts. The list lives in the health directory, so
+# every slot's rotation reads it, and a reboot clears it. The file keeps its
+# old name, .no-handshake. 0 turns the list off.
 NOHS_SKIP_S="${PROTEUS_NOHS_SKIP_S:-21600}"
 NOHS_FILE="$HEALTH_DIR/.no-handshake"
+# Outer bound on one proton-agent run. The program's own deadline (--timeout,
+# 6 s by default) covers the connect, the TLS handshake, and the read together.
+AGENT_TIMEOUT_S="${AGENT_TIMEOUT_S:-15}"
 
 # Streaming gate: reject an exit that can't sustain streaming-grade bandwidth so
 # every promoted slot is streaming-capable. 4K needs ~25 Mbps; surveyed exits do
@@ -204,7 +214,7 @@ ledger_gate() {
         --checks "$probe_checks" --standing "$probe_standing" --of "$probe_of"
 }
 
-# nohs_record <endpoint>: note that the endpoint gave no handshake just now.
+# nohs_record <endpoint>: note that the endpoint gave no working tunnel just now.
 # The write is best effort, because a missing note only lets one more attempt
 # reach the same endpoint.
 nohs_record() {
@@ -229,7 +239,19 @@ nohs_prune() {
     fi
 }
 
-# Comma-separated endpoints that gave no handshake inside the window.
+# agent_present <netns> <conf>: present this slot's certificate to Proton's
+# local agent from inside <netns> and print the agent's one-line answer. The
+# exit status is proton-agent's: 0 connected, 1 jailed, anything else an error
+# that says nothing about the server. The domain is third-party data from the
+# conf header, so it keeps only the characters a host name can have.
+agent_present() {
+    local ns=$1 conf=$2 dom
+    dom=$(sed -n 's/^# physical_domain=//p' "$conf" 2>/dev/null | head -n1 | tr -cd 'A-Za-z0-9.-')
+    ip netns exec "$ns" timeout "$AGENT_TIMEOUT_S" "$BIN"/proton-agent --slot "$SLOT" \
+        ${dom:+--domain "$dom"} 2>&1
+}
+
+# Comma-separated endpoints that gave no working tunnel inside the window.
 nohs_endpoints() {
     (( NOHS_SKIP_S > 0 )) || return 0
     [[ -r "$NOHS_FILE" ]] || return 0
@@ -309,6 +331,26 @@ try_candidate() {
     if (( handshake_ok == 0 )); then
         log "no handshake in 20s"; nohs_record "$new_endpoint"; cleanup_staging; return 10
     fi
+    # Ask Proton's local agent whether the server lets this session out. Showing
+    # it the slot's certificate is also what unjails a session on an Ultra
+    # server, which reads the account's groups only from a certificate
+    # presented there (see proton-agent). A jailed session forwards nothing, so
+    # it is treated like a missing handshake: the endpoint is skipped and no
+    # verdict is recorded. An agent error says nothing about the server, and the egress
+    # probe below decides.
+    # Exit status 1 counts as a jail only together with a jail answer: a crash
+    # that exits 1 must not put a healthy server on the shared skip list.
+    local agent_out agent_rc=0
+    agent_out=$(agent_present "$STAGE_NS" "$conf") || agent_rc=$?
+    agent_out=$(printf '%s' "$agent_out" | head -n1 | tr -d '\000-\037')
+    if (( agent_rc == 1 )) && [[ "$agent_out" =~ ^state=(hard-)?jailed( |$) ]]; then
+        log "agent: $agent_out — discarding"
+        nohs_record "$new_endpoint"; cleanup_staging; return 10
+    elif (( agent_rc == 0 )); then
+        log "agent: $agent_out"
+    else
+        log "agent check gave no answer (${agent_out:-no output}, rc=$agent_rc); the egress probe decides"
+    fi
     # The URL is an IP literal on purpose: nothing in this probe needs a
     # resolver. A staging namespace resolves through the tunnel that was just
     # built, and on some exits that resolver never answers, so the Amazon
@@ -319,7 +361,10 @@ try_candidate() {
     if ! trace=$(ip netns exec "$STAGE_NS" timeout 60 curl -sS \
         --retry 3 --retry-all-errors --retry-delay 2 --max-time 12 \
         https://1.1.1.1/cdn-cgi/trace 2>&1); then
-        log "egress probe failed: $trace"; cleanup_staging; return 10
+        # A handshake that carries no traffic is as dead as no handshake, and
+        # it is no verdict either, so it goes on the same skip list. (A jailed
+        # session the agent did not report ends here too.)
+        log "egress probe failed: $trace"; nohs_record "$new_endpoint"; cleanup_staging; return 10
     fi
     # When curl's --retry papers over a flaky tunnel the blob also carries retry
     # error lines and, on a retried fetch, more than one trace body, so take the
@@ -444,6 +489,17 @@ fi
 if ! "$BIN"/vpnns-up.sh "$SLOT" "$good_conf"; then
     log "ERR: promote vpnns-up failed — slot may be degraded"
     exit 5
+fi
+
+# Show the promoted tunnel the certificate again. vpnns-up.sh has already put
+# the slot back in service, so client traffic may pass during the second or two
+# that this takes. Staging presented the same key to the same server moments
+# ago. A failure here is logged, and slot-warmup presents the certificate again as
+# soon as the slot starts failing.
+if agent_out=$(agent_present "ns-$SLOT" "$good_conf"); then
+    log "agent: $agent_out"
+else
+    log "WARN: agent on the promoted $SLOT: $agent_out"
 fi
 
 # --kill-who=main: the default (all) signals every process in the unit,
