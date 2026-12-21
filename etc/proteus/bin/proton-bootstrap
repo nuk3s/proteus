@@ -14,12 +14,14 @@ from __future__ import annotations
 import asyncio
 import getpass
 import os
+import subprocess
 import sys
 
 # Force proton-sso onto the JsonFiles keyring: the default factory probes
 # SecretService, which raises SecretServiceNotAvailableException on a
 # headless system (no DBus session). That exception is not caught by the
 # backend's own validator, so we bypass the probe by naming the backend.
+from proton.session.exceptions import ProtonAPINotReachable
 from proton.sso import ProtonSSO
 _sso_orig_init = ProtonSSO.__init__
 def _sso_init_json(self, *args, **kwargs):
@@ -47,6 +49,21 @@ CLIENT_METADATA = ClientTypeMetadata(
 )
 
 
+def open_proton_api() -> None:
+    """Refill the firewall's @proton_api set. After a reboot it stays empty until
+    the installer has enabled the unit's timer, and the ruleset then drops the
+    login. A failure is only reported: without the ruleset nothing is needed."""
+    try:
+        r = subprocess.run(["systemctl", "start", "proteus-proton-api-whitelist.service"],
+                           capture_output=True, text=True, timeout=90)
+        problem = r.stderr.strip() if r.returncode else ""
+    except (OSError, subprocess.TimeoutExpired) as e:
+        problem = str(e)
+    if problem:
+        print(f"could not refresh the firewall's list of Proton addresses: {problem}",
+              file=sys.stderr)
+
+
 async def run() -> int:
     api = ProtonVPNAPI(client_type_metadata=CLIENT_METADATA)
 
@@ -54,6 +71,7 @@ async def run() -> int:
         print(f"Already logged in as {api.account_name}. Nothing to do.")
         return 0
 
+    open_proton_api()
     username = input("Proton username: ").strip()
     if not username:
         print("no username", file=sys.stderr)
@@ -66,6 +84,11 @@ async def run() -> int:
         if not result.success and result.twofa_required:
             code = input("2FA code (TOTP): ").strip()
             result = await api.submit_2fa_code(code)
+    except ProtonAPINotReachable:
+        print("Proton could not be reached, so the login was not tried. Check that this "
+              "machine resolves and reaches vpn-api.proton.me, then run this again.",
+              file=sys.stderr)
+        return 3
     except Exception as e:
         if not app_version.is_retired(e):
             raise
@@ -86,7 +109,12 @@ def main() -> int:
     if os.geteuid() != 0:
         print("run as root (session gets written under /etc/Proton)", file=sys.stderr)
         return 2
-    return asyncio.run(run())
+    try:
+        return asyncio.run(run())
+    except EOFError:
+        print("the login asks for a username, a password, and a 2FA code, so it needs a "
+              "terminal: run it from an interactive shell, or with ssh -t", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

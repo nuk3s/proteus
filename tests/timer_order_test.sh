@@ -20,4 +20,16 @@ for t in "$ROOT"/etc/systemd/system/*.timer "$ROOT"/install/templates/*.timer.tm
   assert_eq "$cycle" "0" "not ordered After= $unit, the unit it triggers"
 done
 
+# A rotation killed by SIGKILL or by its start timeout never runs its EXIT
+# trap, so the unit itself must move the drain marker to probation. systemd
+# runs ExecStopPost after every stop and does not start the unit again until
+# it returns, which keeps the unit the marker's only writer. The leading "-"
+# keeps a failure there from marking the unit failed.
+for u in "$ROOT/etc/systemd/system/proteus-rotate-slot@.service" \
+         "$ROOT/install/templates/proteus-rotate-slot@.service.tmpl"; do
+  basename "$u"
+  n=$(grep -cxF 'ExecStopPost=-/etc/proteus/bin/drainlib.sh --finish %i' "$u" || true)
+  assert_eq "$n" "1" "carries the drain ExecStopPost line"
+done
+
 summary

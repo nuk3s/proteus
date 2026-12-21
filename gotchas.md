@@ -550,3 +550,81 @@ To see the groups in each slot's certificate, run
 slot. The command also renews any certificate that lacks one of the account's
 groups or expires within 30 days. The runbook is in operations.md, "Proton
 certificates and the local agent".
+
+## The main-namespace MSS clamp reads the veth, not the tunnel
+
+The forward chain in the main namespace clamps TCP handshakes with
+`tcp option maxseg size set rt mtu`, which uses the MTU of the route the packet
+takes. For client traffic that route is the veth into a slot's namespace, whose
+MTU is 1500, so a client could still announce an MSS of 1460 through a `wg0`
+whose MTU is 1420. Servers then sent segments that did not fit in the tunnel,
+and the replies arrived as fragments: on one gateway, reassembled fragments
+made up 37% of all IP packets received since boot. A router that sends the
+gateway's own traffic through another VPN tunnel made it worse, because that
+tunnel's MTU of 1420 split even correctly sized WireGuard packets. Each slot's
+namespace now clamps forwarded handshakes in both directions to what fits in
+`wg0`, and `PROTEUS_WG_MTU` sets that MTU (see operations.md, "Tunnel MTU and
+fragmentation").
+
+## Proton's server score follows load within a city
+
+The server list gives every logical server a `Score`, lower being better, and
+Proton's own app picks its fastest server by it. Across cities the score tracks
+the distance from the caller of the API: in one sample of the US servers, the
+median was 1.67 in the city nearest the caller and 1.93-1.98 in every other
+city. Within one city it tracks load instead: in the nearest city of that
+sample, it ran from 1.57 for servers under 20% load to 3.98 for servers above
+60%. Ranking single servers by score would
+therefore send every rotation to the same few empty servers, which is the
+reason load is a filter and not a ranking in `mint_logic.py`. The draw ranks
+cities by their median score and nothing finer.
+
+The API library's `ServerFeatureEnum` stops at `IPV6` (16), and the parsed
+`features` of a logical server drops every bit it does not know. Ultra (64) is
+one of those bits, so `mint_logic.is_ultra` reads the raw bitmap in
+`logical.data["Features"]`.
+
+
+## A moved host has flows on two exits until the promotion
+
+When the drain step sweeps a slot whose rotation is running (see architecture.md,
+"Drain, probation, and return during a rotation"), it deletes the pin of each
+host on the slot in `@source_pin`, but it leaves the hosts' open connections
+alone. Those keep the old slot's mark through conntrack, while each new connection goes to the queue
+and lands on another slot. Until the promotion ends the old connections, the
+host therefore sends traffic from two exit IPs at once. A site that ties a
+login to one address can notice the change, and it sees the same thing again
+when the host returns, because connections opened on the temporary slot keep
+that slot until they close. The return re-pins only a host that still holds a
+pin; for a host whose pin expired in the meantime it only deletes the ledger
+row, and `pick()` places that host like any new one.
+
+## Long-lived flows still break at a promotion
+
+The drain moves map entries, not connections. `vpnns-up.sh` deletes the slot's
+namespace and creates it again around the new exit, which removes the
+namespace's connection tracking and NAT state. A connection that is still on
+the slot then leaves from the new exit address, which the remote end does not
+recognise, so the connection fails and the client has to open a new one. The
+drain does not prevent this, but it reduces the
+number of such connections by sending new ones elsewhere from the start of the
+rotation, and the settle wait (`PROTEUS_DRAIN_SETTLE_S`, 30 s after the drain
+began) gives short connections time to finish. It does not wait for long
+downloads, video streams, or SSH sessions. A health rotation and a rotation of a degraded slot skip
+even the settle wait, because their old exit is already failing.
+
+## Health history resets per exit
+
+`rotate-slot.sh` writes `/run/proteus-slot-health/.exit-epoch.proton-N` the
+moment a new exit takes over. The first warmup pass after that restarts
+`FAIL_STREAK` at 0, clears `OK_SINCE`, and deletes the slot's `lat-history` and
+`loss-history`, and `EXIT_EPOCH` in the health file records the epoch that the
+new history belongs to. A pass that started before the epoch is dropped
+outright. The score of a freshly promoted slot therefore rests on a few
+samples (`LAT_SAMPLES` says how many), and a slot that was degraded before the
+promotion shows `STATUS=ok` after its first good pass. Do not compare a slot's
+latency or loss across a promotion as if it were one series. A rotation that
+keeps the old exit (`all-fail`, or a run stopped before `vpnns-up.sh` returned)
+writes no epoch, so its history continues. An epoch later than the current
+time (the clock was stepped back past the promotion) is not treated as a
+promotion: passes are written, so the slot can still be marked degraded.

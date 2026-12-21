@@ -38,7 +38,11 @@ before() {    # <file> <a> <b>: "yes" iff a's first line precedes b's
 }
 cnt_re() { grep -cE -- "$1" || true; }   # count lines of stdin matching an ERE (0 is not an error)
 cnt_fx() { grep -cF -- "$1" || true; }   # ... a fixed string
-userns_ok() { command -v unshare >/dev/null 2>&1 && unshare -rn true 2>/dev/null; }
+# A container can allow the namespace and still mount /proc/sys read-only.
+userns_ok() {
+    command -v unshare >/dev/null 2>&1 \
+        && unshare -rn sh -c 'ip link add probe0 type dummy && echo 1 > /proc/sys/net/ipv6/conf/probe0/disable_ipv6' 2>/dev/null
+}
 
 # ---------------------------------------------------------------------------
 echo "layer 1 (routing): vpnns-up.sh never opens a fall-through window"
@@ -392,6 +396,7 @@ enable_calls() {  # <exit status for the routeguard enable>
   ( cd "$ROOT" && . install/install.sh && set +e
     SLOT_COUNT=1
     systemctl() { echo "systemctl $*"; [[ "$*" == *proteus-routeguard* ]] && return "$RG_ENABLE_RC"; return 0; }
+    install_egress_gate() { :; }   # its own test is install_repo_files_test.sh
     RG_ENABLE_RC=$1 enable_services 2>&1 ) || true
 }
 CALLS=$(enable_calls 0)

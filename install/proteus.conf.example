@@ -22,6 +22,9 @@ CLIENT_GW_IP=172.16.1.5
 # Number of rotating Proton WireGuard slots (client egress tunnels). 1-9
 # (capped at 9: a 2-digit index overflows the 15-char veth name limit during
 # staged rotation, e.g. v-proton-10-s-ns is 16 chars).
+# Each slot is one connection on the Proton plan, and the DNS tunnel is one more,
+# so the plan must allow SLOT_COUNT + 1 connections at a time. The exit country
+# needs at least as many servers.
 SLOT_COUNT=5
 
 # Space-separated resolvers written to the per-netns resolv.conf of each
@@ -49,11 +52,18 @@ DNS_UPSTREAMS="9.9.9.9 9.9.9.10 149.112.112.10"
 # DNS-over-TLS back automatically — but then clients get no NetShield.
 UNBOUND_UPSTREAM=10.2.0.1
 
-# Proton country code used when minting new WireGuard configs.
+# Two-letter country code of the exits, as Proton's server list spells it. The
+# installer checks that the account has usable servers there before it registers
+# any key, and lists the countries that do when there are none. Servers that
+# Proton flags for streaming go first. In a country with few of them, the others
+# are used as well.
 PROTON_COUNTRY=US
 
-# Minimum acceptable throughput (Mbps) for a slot to be considered healthy
-# by the streaming-bandwidth probe.
+# Minimum throughput, in whole Mbps (1-500), that a candidate exit must reach
+# before it is promoted. 25 suits 4K video. Every exit runs through this box's own
+# line, so on a slow line the default would reject most exits. Set it to about
+# half of what the line delivers; the preflight measures the line and suggests a
+# value.
 STREAMING_MIN_MBPS=25
 
 # Seconds before the apply-phase nftables auto-revert fires if you never
@@ -68,11 +78,12 @@ UI_PORT=8443
 
 # One extra source CIDR allowed to reach the web UI on the mgmt interface, on
 # top of MGMT_CIDR. Use this for an admin/workstation subnet that isn't the
-# proxy's own mgmt network, including a trusted VLAN that egresses through the
-# UDM tunnel: this setting, not the tunnel, is what gives it the UI. It takes
-# exactly one CIDR. The UI traffic must reach MGMT_IFACE: a UniFi Traffic Route
-# scoped to all destinations (rather than Internet) sends it in through wg-udm
-# instead, where the input chain drops it. Default 127.0.0.1/32 means "no extra
+# proxy's own mgmt network, including a trusted VLAN that egresses through
+# the router tunnel (wg-udm): this setting, not the tunnel, is what gives it the UI. It takes
+# exactly one CIDR. The UI traffic must reach MGMT_IFACE: a policy route on the
+# router (for example a UniFi Traffic Route) that covers all destinations, rather
+# than only the internet, sends it in through wg-udm instead, where the input
+# chain drops it. Default 127.0.0.1/32 means "no extra
 # source".
 UI_MGMT_EXTRA=127.0.0.1/32
 

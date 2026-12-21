@@ -49,7 +49,13 @@ kv() {
         END { for (j = 1; j <= n; j++) print order[j] "=" val[order[j]] }' "$1"
 }
 val() { kv "$F" | awk -F= -v k="$1" '$1 == k { print substr($0, length(k) + 2) }'; }
-userns_ok() { command -v unshare >/dev/null 2>&1 && unshare -rn true 2>/dev/null; }
+# The behaviour checks need a private namespace that takes dummy interfaces and
+# lets their sysctls be written (a container can mount /proc/sys read-only), on
+# a kernel with IPv6 (a host booted with ipv6.disable=1 has no such sysctls).
+userns_ok() {
+    command -v unshare >/dev/null 2>&1 && [[ -d /proc/sys/net/ipv6 ]] \
+        && unshare -rn sh -c 'ip link add probe0 type dummy && echo 1 > /proc/sys/net/ipv6/conf/probe0/disable_ipv6' 2>/dev/null
+}
 
 # ---------------------------------------------------------------------------
 echo "the file: the values the routing depends on"

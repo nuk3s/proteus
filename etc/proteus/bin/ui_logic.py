@@ -17,6 +17,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass
 
+import dispatcher_logic
 import ledger
 import trusted
 
@@ -94,63 +95,68 @@ KNOB_GROUPS = [
 
 KNOBS = {k.key: k for k in [
     Knob("PROTEUS_ROT_THRESHOLD", "rotation", "int", 1, 20, applies="next warmup pass",
-         label="Auto-rotate after N failures", unit="fails", default="5",
-         help="Consecutive failed health checks before a slot rotates itself to a fresh server."),
+         label="Failures before an exit is replaced", unit="failures", default="5",
+         help="How many health checks in a row have to fail before an exit moves to another "
+              "server on its own. The checks run every 10 seconds."),
     Knob("PROTEUS_ROT_COOLDOWN", "rotation", "int", 60, 86400, applies="next warmup pass",
-         label="Min time between auto-rotations", unit="s", default="300",
-         help="A slot won't health-rotate again until this many seconds have passed."),
+         label="Shortest time between those replacements", unit="s", default="300",
+         help="After an exit is replaced for failing, it is not replaced for the same reason "
+              "again until this much time has passed."),
     Knob("PROTEUS_STREAMING_MIN_MBPS", "gates", "int", 1, 500, applies="next rotation",
-         label="Minimum throughput to accept a server", unit="Mbps", default="25",
-         help="A newly-minted server must sustain at least this speed or it's rejected."),
+         label="Slowest server to accept", unit="Mbps", default="25",
+         help="A new server has to download at least this fast. Set it below the speed of the "
+              "internet connection, or no server can pass."),
     Knob("PROTEUS_DEGRADED_AFTER", "gates", "int", 1, 10, applies="next warmup pass",
-         label="Mark degraded after N bad passes", unit="fails", default="2",
-         help="Failed warmup passes before a slot is flagged degraded."),
+         label="Failures before an exit counts as not responding", unit="failures", default="2",
+         help="After this many failed health checks in a row, new devices avoid the exit, and "
+              "the devices on it move to another one."),
     Knob("PROTEUS_REP_MIN_MANDATORY_PASS", "gates", "int", 0, 5, applies="next rotation",
-         label="Reputation checks that must pass", unit="", default="4",
-         help="A new server must clear at least this many mandatory reputation probes."),
+         label="Mandatory sites that must work", unit="", default="4",
+         help="A new server has to reach at least this many of the mandatory sites on the Health "
+              "checks page."),
     Knob("PROTEUS_REP_MAX_MANDATORY_ERRORS", "gates", "int", 0, 5, applies="next rotation",
-         label="Reputation errors tolerated", unit="", default="1",
-         help="Maximum failed mandatory reputation probes before a server is rejected."),
+         label="Mandatory site errors that reject a server", unit="", default="1",
+         help="A new server is rejected once this many mandatory sites return an error or do not "
+              "answer."),
     Knob("PROTEUS_PLAYABILITY_CHECK", "gates", "str", choices=("on", "off"),
          applies="next warmup pass",
-         label="Keep checking streaming after go-live", unit="", default="on",
-         help="A new server is always tested for video playback before it goes live, "
-              "but an exit can get blocked later. With this on, live servers are "
-              "re-tested about every 15 minutes and swapped out if video stops "
-              "working — otherwise they keep serving until their next daily rotation."),
+         label="Keep checking YouTube", unit="", default="on",
+         help="A new server always has to play a YouTube video before it is used, but YouTube can"
+              " block it later. With this on, each exit is tested again about every 15 minutes "
+              "and replaced when the video stops playing. With it off, a blocked exit stays until"
+              " its next daily rotation."),
     Knob("PROTEUS_CF_TIER", "gates", "str", choices=("mandatory", "advisory"),
          applies="next rotation and next live check", kick="proteus-dispatcher.service",
-         label="Require cf ok", unit="", default="mandatory",
-         help="mandatory (default): a tunnel must be cf ok. A candidate that fails a canary, "
-              "or that gets a Cloudflare block page (error 1xxx) from the site of any custom "
-              "health check, is never promoted. A flagged tunnel gets no new clients and is replaced. "
-              "advisory: the canaries still run and the badges still show, but nothing acts on them."),
+         label="Require the Cloudflare check", unit="", default="mandatory",
+         help="mandatory: a new server that a Cloudflare test site challenges or blocks is not "
+              "used, and neither is one that gets a Cloudflare block page (error 1xxx) from any "
+              "site on the Health checks page. An exit flagged later gets no new devices and is "
+              "replaced. advisory: the sites are still tested and shown, but nothing acts on the "
+              "result."),
     Knob("PROTEUS_LIVECHECK", "gates", "str", choices=("on", "off"), applies="next warmup pass",
-         label="Keep checking canaries after go-live", unit="", default="on",
-         help="Re-test live exits about every 15 minutes against the canaries and all custom "
-              "health checks. With Require cf ok set to mandatory, a tunnel that fails a canary, "
-              "or that gets a Cloudflare block page (error 1xxx) from the site of a custom health "
-              "check, gets no new clients at once, is re-checked at the next turn (about 4 minutes), "
-              "and is rotated if it fails again."),
+         label="Keep checking Cloudflare", unit="", default="on",
+         help="Tests each exit again about every 15 minutes against the Cloudflare test sites and"
+              " the added health checks. While the Cloudflare check is mandatory, a flagged exit "
+              "gets no new devices at once, is tested again about 4 minutes later, and is "
+              "replaced if it fails again."),
     Knob("PROTEUS_LIVECHECK_FAILS", "gates", "int", 1, 10, applies="next warmup pass",
-         label="Live-check failures before rotating", unit="fails", default="2",
-         help="Consecutive failures of one check before the exit is rotated. In advisory a "
-              "canary never rotates an exit. With Require cf ok set to mandatory, a flagged tunnel "
-              "is re-checked at the next turn, so two failures take about 4 minutes."),
+         label="Failed checks before an exit is replaced", unit="failures", default="2",
+         help="How many times in a row the same site has to fail. While the Cloudflare check is "
+              "advisory, a Cloudflare test site does not cause a replacement."),
     Knob("PROTEUS_LIVECHECK_ROT_COOLDOWN", "gates", "int", 300, 86400, applies="next warmup pass",
-         label="Min time between live-check rotations", unit="s", default="3600",
-         help="Per exit, shared with the streaming re-check."),
+         label="Shortest time between check-driven replacements", unit="s", default="3600",
+         help="Counted per exit, and shared with replacements that YouTube causes."),
     Knob("PROTEUS_PROTON_COUNTRY", "proton-dns", "str", pattern=r"^[A-Z]{2}$", applies="next rotation",
          label="Exit country", unit="", default="US",
-         help="Two-letter country code for newly-minted Proton exit servers (e.g. US, CH, NL)."),
+         help="The two-letter code of the country that new servers are in, such as US, CH, or NL."),
     Knob("PROTEUS_DNS_LATENCY_THRESHOLD_MS", "proton-dns", "int", 20, 2000, applies="next DNS check",
-         label="Rotate DNS above latency", unit="ms", default="150",
-         help="Rotate the dedicated DNS tunnel if resolver latency climbs past this. "
-              "The resolver now sits inside the tunnel (~12ms typical, ~70ms on the "
-              "worst exit), so this measures tunnel round-trip, not internet quality."),
+         label="Slowest DNS answer to accept", unit="ms", default="150",
+         help="The DNS tunnel moves to another server when a lookup through it takes longer than "
+              "this. The lookup is answered inside the tunnel, so the figure is mostly the round "
+              "trip to the server."),
     Knob("PROTEUS_DNS_ROTATE_COOLDOWN", "proton-dns", "int", 300, 86400, applies="next DNS check",
-         label="Min time between DNS rotations", unit="s", default="3600",
-         help="The DNS tunnel won't rotate again until this many seconds have passed."),
+         label="Shortest time between DNS tunnel changes", unit="s", default="3600",
+         help="The DNS tunnel does not change server again until this much time has passed."),
     Knob("PROTEUS_NETSHIELD_LEVEL", "proton-dns", "int", 0, 2, applies="next fresh DNS mint",
          label="Ad & tracker blocking (NetShield)", unit="", default="2",
          help="Proton NetShield: 0 off, 1 malware only, 2 malware + ads + trackers. "
@@ -186,54 +192,59 @@ KNOBS = {k.key: k for k in [
               "printer or NAS on the LAN."),
     Knob("PROTEUS_UDM_DNS", "udm", "iplist", applies="the next pairing you generate",
          label="DNS server for trusted hosts", unit="", default="",
-         help="The resolver the UDM tunnel hands to hosts routed through it. Use your own "
+         help="The resolver the router tunnel hands to devices routed through it. Use your own "
               "LAN resolver — the ad-blocking one those hosts already use — not a public "
               "or in-tunnel one: trusted hosts send their traffic out through the rotating "
               "exits but must keep resolving internal names and keep their ad-blocking. "
-              "One IP address, or several separated by commas. There is no default, and "
-              "UniFi will not save a VPN Client without it."),
+              "One IP address, or several separated by commas. There is no default. Some "
+              "routers, UniFi among them, reject a VPN client without one."),
     Knob("PROTEUS_SCORE_LAT_COEF", "advanced", "float", 0.0, 10.0, applies="next warmup pass",
-         label="Latency penalty weight", unit="/ms", default="0.1",
-         help="How hard median latency drags a slot's health score down."),
+         label="Weight of latency", unit="/ms", default="0.1",
+         help="How much each millisecond of latency lowers an exit's health score."),
     Knob("PROTEUS_SCORE_JIT_COEF", "advanced", "float", 0.0, 10.0, applies="next warmup pass",
-         label="Jitter penalty weight", unit="/ms", default="0.5",
-         help="How hard latency jitter drags a slot's health score down."),
+         label="Weight of jitter", unit="/ms", default="0.5",
+         help="How much each millisecond of variation in latency lowers an exit's health score."),
     Knob("PROTEUS_SCORE_TP_WEIGHT", "advanced", "float", 0.0, 10.0, applies="next warmup pass",
-         label="Throughput bonus weight", unit="", default="0.3",
-         help="How much measured throughput lifts a slot's health score."),
+         label="Weight of speed", unit="", default="0.3",
+         help="How much measured download speed raises an exit's health score."),
     Knob("PROTEUS_SCORE_LOSS_COEF", "advanced", "float", 0.0, 10.0, applies="next warmup pass",
-         label="Loss penalty weight", unit="/%", default="2",
-         help="How hard packet loss drags a slot's health score down. Loss is the share of "
-              "the last 60 warmup passes that failed, needed a retry, or took over 1 s to connect."),
+         label="Weight of packet loss", unit="/%", default="2",
+         help="How much each percent of loss lowers an exit's health score. Loss is the share of "
+              "the last 60 health checks that failed, needed a retry, or took over a second to "
+              "connect."),
     Knob("PROTEUS_SCORE_FLOOR", "advanced", "float", 0.0, 100.0,
          applies="immediately", kick="proteus-dispatcher.service",
-         label="Health floor", unit="", default="70",
-         help="New clients go only to slots with at least this health score. When no slot "
-              "reaches it, every healthy slot stays in use. 0 turns the floor off."),
+         label="Lowest health score for new devices", unit="", default="70",
+         help="New devices go only to exits with at least this health score. When no exit reaches"
+              " it, every working exit stays in use. 0 turns the limit off."),
     Knob("PROTEUS_SPREAD_BAND", "advanced", "float", 0.0, 100.0,
          applies="immediately", kick="proteus-dispatcher.service",
-         label="Load-spread score window", unit="", default="40",
-         help="Clients are spread across all slots whose score (0 to 100) is within this window of the best."),
+         label="Score range for sharing devices", unit="", default="40",
+         help="New devices are shared among all exits whose score is within this many points of "
+              "the best one."),
     Knob("PROTEUS_PIN_TTL_S", "advanced", "int", 300, 86400,
          applies="immediately", kick="proteus-dispatcher.service",
-         label="Client stickiness", unit="s", default="21600",
-         help="How long a client stays pinned to the same slot before it can be re-spread."),
+         label="How long a device keeps its exit", unit="s", default="21600",
+         help="A device keeps the same exit for this long. After that, its next connection can be "
+              "given a different one."),
     Knob("PROTEUS_CF_QUARANTINE_MIN_EXITS", "advanced", "int", 2, 50, applies="next check",
-         label="Exits before a canary is called site-wide", unit="exits", default="8",
-         help="A canary that no exit has passed across this many distinct exits in 24h is "
-              "quarantined: still probed, but it no longer rejects exits or triggers rotations."),
+         label="Exits a site must block before it is ignored", unit="exits", default="8",
+         help="A Cloudflare test site that has blocked every exit in 24 hours, and at least this "
+              "many of them, no longer rejects exits. It is still tested, and it counts again "
+              "once an exit gets through."),
     Knob("PROTEUS_MINT_EXPLORE", "advanced", "float", 0.0, 1.0, applies="next rotation",
-         label="Exploration rate", unit="", default="0.5",
-         help="Chance that an odd-numbered rotation attempt tries a server with no history "
-              "once the known-good pool is at target. Below target, exploration is certain."),
+         label="How often to try unknown servers", unit="", default="0.5",
+         help="The chance, from 0 to 1, that every other attempt of a rotation tries a server "
+              "with no history. While fewer servers than the goal below are known to pass, those "
+              "attempts always do."),
     Knob("PROTEUS_MINT_POOL_TARGET", "advanced", "int", 1, 200, applies="next rotation",
-         label="Known-good exit pool target", unit="exits", default="20",
-         help="How many distinct exits meeting the standard the ledger should hold. "
-              "Below this, rotations keep exploring new servers."),
+         label="Goal for servers known to pass", unit="exits", default="20",
+         help="Rotations keep trying unknown servers until this many are known to pass every "
+              "check."),
     Knob("PROTEUS_MINT_REUSE_MIN_S", "advanced", "int", 0, 2592000, applies="next rotation",
-         label="Min time before reusing an exit IP", unit="s", default="604800",
-         help="Keeps the fleet from cycling through the same few exits. Relaxed only when "
-              "every eligible exit was used within the window."),
+         label="Shortest time before a server is used again", unit="s", default="604800",
+         help="Keeps the exits from cycling through the same few servers. It is ignored when "
+              "every suitable server was used within this time."),
 ]}
 
 # Belt-and-braces: overlay values stay shell-inert. `:` and `,` are here for an
@@ -397,7 +408,8 @@ class Lockout:
 
 def slot_summary(name: str, state: dict, health: dict,
                  next_rotation: int | None, rotating: bool, now: float,
-                 cf: dict | None = None) -> dict:
+                 cf: dict | None = None, playability: dict | None = None,
+                 drain: dict | None = None) -> dict:
     try:
         updated = float(health.get("SCORE_UPDATED_AT") or 0)
     except ValueError:
@@ -443,7 +455,34 @@ def slot_summary(name: str, state: dict, health: dict,
         "cf": {"clean": cf_clean,
                "failing": [h for h in (cf.get("FAILING") or "").split(",") if h],
                "at": cf_at},
+        # The last YouTube playability verdict; None before the first one.
+        "playable": {"yes": True, "no": False}.get(
+            (playability or {}).get("PLAYABLE", ""), None),
+        "drain": drain,
+        # Set by the first install when no candidate passed every check: the
+        # checks this exit was accepted without. The next rotation that finds a
+        # passing exit rewrites the sidecar without it.
+        "provisional": [r for r in (state.get("PROVISIONAL") or "").split(",")
+                        if r in PROVISIONAL_REASONS],
     }
+
+
+PROVISIONAL_REASONS = ("speed", "canary", "youtube", "check")
+
+
+def drain_summary(view: dict, now: int, missing: dict[str, list[str]]) -> dict[str, dict]:
+    """What the panel shows about each slot that is draining or in probation.
+
+    `view` is dispatcher_logic.load_drain_view's result, and `missing` names
+    the checks each slot in probation still has to pass.
+    """
+    out: dict[str, dict] = {}
+    for slot, phase in dispatcher_logic.excluded_slots(view, now).items():
+        m = view[slot]
+        out[slot] = {"phase": phase, "trigger": m.trigger, "outcome": m.outcome,
+                     "since": m.since or m.drain_at, "deadline": m.deadline,
+                     "returns": m.return_on, "missing": missing.get(slot, [])}
+    return out
 
 
 # --- egress health checks (custom reputation-probe sites) ----------------------

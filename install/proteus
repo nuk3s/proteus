@@ -10,16 +10,18 @@
 # "Proteus" is the product it presents.
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-source "$HERE/lib/tui.sh"
 
 DEMO=0
 case "${1:-}" in
     --demo) DEMO=1;;
-    --help|-h) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
+    --help|-h) awk 'NR > 1 { if (!/^#/) exit; sub(/^# ?/, ""); print }' "$0"; exit 0;;
     "") ;;
     *) echo "unknown option: $1 (try --help)"; exit 1;;
 esac
+# tui.sh decides on colors when it is sourced, so this has to come first.
 [[ $DEMO == 1 ]] && export PROTEUS_FORCE_COLOR=1
+source "$HERE/lib/tui.sh"
+source "$HERE/lib/conf.sh"
 CONF="$HERE/proteus.conf"
 
 # --- demo helpers -------------------------------------------------------------
@@ -61,7 +63,7 @@ screen_config() {
     step "Describe the network"
     note "Proteus sits between your client VLAN and the internet."
     echo
-    local mgmt_if client_if mgmt_cidr client_cidr gw slots
+    local mgmt_if client_if mgmt_cidr client_cidr gw slots country min_mbps
     if [[ $DEMO == 1 ]]; then
         info "detected interfaces:"
         kv "ens18" "10.0.0.42/24   ${DIM}(mgmt — reachable now)${RESET}"
@@ -72,7 +74,9 @@ screen_config() {
         demo_answer "management CIDR" "10.0.0.0/24";      mgmt_cidr=10.0.0.0/24;     beat .4
         demo_answer "client VLAN CIDR" "172.16.1.0/24";   client_cidr=172.16.1.0/24; beat .4
         demo_answer "gateway IP on the VLAN" "172.16.1.5"; gw=172.16.1.5;            beat .4
-        demo_answer "how many rotating exits" "5";        slots=5;                   beat .6
+        demo_answer "how many rotating exits" "5";        slots=5;                   beat .4
+        demo_answer "exit country (two letters)" "US";    country=US;                beat .4
+        demo_answer "minimum speed of an exit, in Mbps" "25"; min_mbps=25;           beat .6
     else
         # real detection: list non-loopback links with their v4 addr
         info "interfaces on this host:"
@@ -82,41 +86,52 @@ screen_config() {
         [[ -z "$(ip -o -4 addr show 2>/dev/null | awk '$2!="lo"')" ]] && \
             while read -r l; do note "$l"; done < <(ip -o link show 2>/dev/null | awk -F': ' '$2!="lo"{print $2}')
         echo
+        # The values of an existing config are the defaults. One that depends on
+        # an earlier answer is a default only while that answer is the old one.
         local guess_mgmt guess_client
+        old() { conf_get "$CONF" "$1"; }
+        [[ -f "$CONF" ]] && note "Press enter to keep a value of the existing proteus.conf."
         guess_mgmt=$(ip -o -4 route show default 2>/dev/null | awk '{print $5; exit}')
         guess_client=$(ip -o link show 2>/dev/null | awk -F': ' -v m="$guess_mgmt" '$2!="lo"&&$2!=m{print $2; exit}')
-        mgmt_if=$(ask "management interface (has your SSH/route)" "${guess_mgmt:-eth0}")
-        client_if=$(ask "client-VLAN interface" "${guess_client:-eth1}")
-        mgmt_cidr=$(ask "management CIDR (subnet you admin from)" "$(ip -o -4 addr show "$mgmt_if" 2>/dev/null | awk '{print $4; exit}')")
-        client_cidr=$(ask "client VLAN CIDR" "172.16.1.0/24")
-        gw=$(ask "gateway IP Proteus owns on the VLAN" "${client_cidr%.*}.5")
-        slots=$(ask "how many rotating exits (1-9)" "5")
+        mgmt_if=$(ask "management interface (carries SSH and the default route)" "$(o=$(old MGMT_IFACE); echo "${o:-${guess_mgmt:-eth0}}")")
+        client_if=$(ask "client-VLAN interface" "$(o=$(old CLIENT_IFACE); echo "${o:-${guess_client:-eth1}}")")
+        local def=""
+        [[ "$mgmt_if" == "$(old MGMT_IFACE)" ]] && def=$(old MGMT_CIDR)
+        mgmt_cidr=$(ask "management CIDR (subnet of the admin hosts)" "${def:-$(ip -o -4 addr show "$mgmt_if" 2>/dev/null | awk '{print $4; exit}')}")
+        def=$(old CLIENT_VLAN_CIDR)
+        client_cidr=$(ask "client VLAN CIDR" "${def:-172.16.1.0/24}")
+        [[ "$client_cidr" == "$def" ]] && def=$(old CLIENT_GW_IP) || def=""
+        gw=$(ask "gateway IP Proteus owns on the VLAN" "${def:-${client_cidr%.*}.5}")
+        def=$(old SLOT_COUNT); slots=$(ask "how many rotating exits (1-9)" "${def:-5}")
+        def=$(old PROTON_COUNTRY); country=$(ask "exit country (two letters)" "${def:-US}")
+        country=${country^^}
+        note "An exit slower than the minimum is rejected. 25 suits 4K video; on a"
+        note "slow line, enter about half of what the line delivers."
+        def=$(old STREAMING_MIN_MBPS)
+        min_mbps=$(ask "minimum speed of an exit, in Mbps (1-500)" "${def:-25}")
     fi
     echo
     if [[ $DEMO == 0 ]]; then
-        cat > "$CONF" <<CFG
-MGMT_IFACE=$mgmt_if
-CLIENT_IFACE=$client_if
-MGMT_CIDR=$mgmt_cidr
-CLIENT_VLAN_CIDR=$client_cidr
-CLIENT_GW_IP=$gw
-SLOT_COUNT=$slots
-DNS_UPSTREAMS="9.9.9.9 9.9.9.10 149.112.112.10"
-# Gateway resolver forwards here; 10.2.0.1 is Proton's in-tunnel NetShield
-# resolver, reachable inside every Proton tunnel. See proteus.conf.example.
-UNBOUND_UPSTREAM=10.2.0.1
-PROTON_COUNTRY=US
-STREAMING_MIN_MBPS=25
-# Can devices on the client VLAN reach the admin panel? The UI applies no
-# source-based authorisation, so "yes" means any client-VLAN device with the
-# passphrase has full control. Default no = management LAN only.
-UI_CLIENT_VLAN_ACCESS=no
-CFG
+        # Only the answers above change; every other line of the file stays.
+        local saved=""
+        if [[ -f "$CONF" ]]; then
+            saved=$(conf_backup "$CONF") \
+                || { bad "could not back up $CONF; nothing was changed"; exit 1; }
+        else
+            cp "$HERE/proteus.conf.example" "$CONF" || { bad "could not create $CONF"; exit 1; }
+        fi
+        { conf_set "$CONF" MGMT_IFACE "$mgmt_if" && conf_set "$CONF" CLIENT_IFACE "$client_if" \
+            && conf_set "$CONF" MGMT_CIDR "$mgmt_cidr" && conf_set "$CONF" CLIENT_VLAN_CIDR "$client_cidr" \
+            && conf_set "$CONF" CLIENT_GW_IP "$gw" && conf_set "$CONF" SLOT_COUNT "$slots" \
+            && conf_set "$CONF" PROTON_COUNTRY "$country" && conf_set "$CONF" STREAMING_MIN_MBPS "$min_mbps"; } \
+            || { bad "could not write $CONF${saved:+; the previous file is $saved}"; exit 1; }
+        [[ -n "$saved" ]] && note "The previous config is saved as $(basename "$saved")."
     fi
     box "Configuration" \
         "$(printf '%-14s %s' 'mgmt'    "$mgmt_if  ($mgmt_cidr)")" \
         "$(printf '%-14s %s' 'client'  "$client_if  ($client_cidr, gw $gw)")" \
         "$(printf '%-14s %s' 'exits'   "$slots rotating Proton tunnels + a dedicated DNS tunnel")" \
+        "$(printf '%-14s %s' 'exit rules' "in $country, at least $min_mbps Mbps each")" \
         "$(printf '%-14s %s' 'dns'     "clients resolve via Proton NetShield (10.2.0.1)")"
     echo
     [[ $DEMO == 1 ]] && beat 1.4 || { confirm "Looks right?" Y || { warn "edit $CONF and re-run"; exit 1; }; }
@@ -160,8 +175,8 @@ screen_apply() {
     if [[ $DEMO == 1 ]]; then
         spin "installing dependencies (apt)" 1.4
         spin "rendering nftables, unbound, systemd units" 1.0
-        spin "installing 16 runtime scripts + 12 units" 0.8
-        spin "arming 600s auto-revert, loading kill-switch" 1.1
+        spin "installing runtime scripts and systemd units" 0.8
+        spin "arming $( source "$HERE/lib/common.sh"; _apply_defaults; echo "$NFT_REVERT_SECONDS" )s auto-revert, loading kill-switch" 1.1
         echo; ok "gateway applied — kill-switch live, forwarding on."
     else
         source "$HERE/lib/common.sh"; source "$HERE/lib/render.sh"; source "$HERE/lib/apply.sh"
@@ -169,6 +184,8 @@ screen_apply() {
         local stage="$HERE/.staging"
         info "installing dependencies…"
         install_deps_wrap || { bad "dependency install failed — see: sudo ./install/install.sh --render"; exit 1; }
+        # A minimal image gets curl only with the dependencies.
+        if [[ "${LINE_SPEED_SKIPPED:-0}" == 1 ]]; then check_line_speed || true; fi
         # Start from an empty staging dir. render_all only ever adds files, and
         # apply_files installs every unit it finds there, so a file left by an
         # earlier run (a unit since dropped from the templates) would ship too.
@@ -176,7 +193,7 @@ screen_apply() {
         info "rendering config…"
         render_all "$stage" >/dev/null \
             || { bad "rendering failed (see the error above); nothing was installed"; exit 1; }
-        info "applying files + network (behind ${NFT_REVERT_SECONDS:-600}s revert)…"
+        info "applying files + network (behind ${NFT_REVERT_SECONDS}s revert)…"
         # This wizard runs without set -e, so each step's status is checked
         # here; "gateway applied" must mean it was.
         apply_files "$stage" >/dev/null \
@@ -238,14 +255,20 @@ screen_confirm() {
         info "Proton login (skips if already logged in):"
         ( source "$HERE/install.sh" && proton_bootstrap ) \
             || { bad "Proton login failed — retry with: sudo /etc/proteus/bin/proton-bootstrap, then sudo ./install/install.sh --confirm"; exit 1; }
-        info "minting initial exits (this takes a couple of minutes):"
+        info "checking the Proton plan and the exit country:"
+        ( source "$HERE/install.sh" && proton_fit_check ) \
+            || { bad "stopped before the first tunnel — the line above says what to change and how to resume"; exit 1; }
+        info "minting initial exits (a minute or two per exit, longer when many are rejected):"
         ( source "$HERE/install.sh" && initial_mint ) || warn "some initial mints failed — their timers will retry"
         info "enabling services:"
         ( source "$HERE/install.sh" && enable_services ) || warn "some services failed to enable — check: systemctl status 'proteus-*'"
         ( source "$HERE/install.sh" && doctor_post ) || true
     fi
-    echo; ok "all exits promoted · dispatcher active · daily rotation armed."
-    [[ $DEMO == 1 ]] && beat 1
+    if [[ $DEMO == 1 ]]; then
+        echo; ok "all exits promoted · dispatcher active · daily rotation armed."; beat 1
+    else
+        echo; ok "go-live finished. Any slot without a passing exit is named above."
+    fi
 }
 
 # ---- 4.5. web UI passphrase ---------------------------------------------------
@@ -329,4 +352,7 @@ main() {
     screen_rotation
     screen_done
 }
-main
+# Only run when executed, so a test can source the screens.
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main
+fi

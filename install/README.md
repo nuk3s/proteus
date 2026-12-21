@@ -6,8 +6,11 @@ config file, with a preflight doctor and an SSH-lockout apply guard.
 ## Prerequisite
 
 This box must already be the client VLAN's default gateway — point the
-VLAN's gateway at your chosen `CLIENT_GW_IP` (the upstream router/UniFi
-still holds the /24 for DHCP; the installer doesn't touch DHCP).
+VLAN's gateway at the chosen `CLIENT_GW_IP` (the upstream router, for example
+a UniFi gateway, still runs DHCP for the VLAN; the installer does not touch DHCP).
+
+The Proton account needs a paid Proton VPN plan with `SLOT_COUNT` + 1 free
+connections: one for each rotating slot and one for the DNS tunnel.
 
 ## Steps
 
@@ -18,6 +21,21 @@ $EDITOR install/proteus.conf              # set MGMT_IFACE, CLIENT_IFACE, CIDRs,
 sudo ./install/install.sh --check          # read-only preflight doctor
 sudo ./install/install.sh                  # doctor -> deps -> render -> apply, then stops
 ```
+
+The wizard, `sudo ./install/proteus`, asks for the eight settings that depend on
+the site and writes them to `install/proteus.conf`. When the file exists, its
+values are the defaults, every other line stays as it is, and the previous
+version is saved next to it as `proteus.conf.bak-<time>`.
+
+The doctor fails when the SSH session that runs the installer would not survive
+the new ruleset, which accepts SSH only over IPv4, on port 22 of `MGMT_IFACE`,
+from a private (RFC 1918) address. Other sessions that would be cut are a
+warning.
+
+The doctor also downloads up to 25 MB from `speed.cloudflare.com`, for at most
+15 seconds, to measure the line. When the line is slower than about 1.3 times
+`STREAMING_MIN_MBPS`, the doctor warns and names a value that fits. The warning
+does not stop the install.
 
 The bare run deliberately stops after apply: nothing is minted, enabled or
 started until you confirm you can still reach the box.
@@ -44,12 +62,29 @@ egress), cancel the timer:
 
 ```bash
 sudo ./install/install.sh --confirm        # cancels the revert, then runs Proton
-                                           # login -> initial mint -> enable
-                                           # services -> verify
+                                           # login -> fit check -> initial
+                                           # mint -> enable services -> verify
 ```
 
+The fit check asks Proton what the account and `PROTON_COUNTRY` offer, before
+any key is registered. It stops the install when the account is a free one, or
+when the country has no usable server. It warns when the country has fewer
+servers than `SLOT_COUNT` + 1, or when the plan allows fewer connections than
+that. After a stop, the confirmed ruleset stays in place, and it loads again at every boot. Upgrade the plan or
+edit `install/proteus.conf`, then run `sudo ./install/install.sh --confirm`
+again. It finds no revert timer to cancel, takes over `PROTON_COUNTRY`,
+`STREAMING_MIN_MBPS`, and `SLOT_COUNT` from the edited file, and goes on. A
+change to any other setting needs a full run without `--confirm` first. A value
+for the country or the speed that was set in the web UI still wins over
+`proteus.conf`.
+
 Initial mint runs the full rotation pipeline for every slot plus the DNS
-tunnel, so `--confirm` takes a couple of minutes per slot.
+tunnel, so `--confirm` takes a couple of minutes per slot, or up to 25 minutes
+for a slot whose candidates are rejected one after another. When none of them
+passes, the slot takes the best one that had a working tunnel, as a provisional
+exit. A slot whose provisional exit failed a Cloudflare canary is tried once more,
+because a canary site that blocked every server so far is set aside by then. The last lines of the phase count the provisional and the empty slots and
+say what to do (see `operations.md`, "Provisional exits").
 
 `--render` stops one phase earlier than a bare run: doctor + deps + render +
 diff, nothing applied. It is not read-only — the deps phase apt-installs

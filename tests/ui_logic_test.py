@@ -493,7 +493,7 @@ def test_cf_knobs_registered_and_validated():
 
 def test_cf_tier_knob_is_the_require_cf_ok_switch():
     k = ui_logic.KNOBS["PROTEUS_CF_TIER"]
-    assert (k.label, k.default, k.choices) == ("Require cf ok", "mandatory", ("mandatory", "advisory"))
+    assert (k.label, k.default, k.choices) == ("Require the Cloudflare check", "mandatory", ("mandatory", "advisory"))
     assert k.group == "gates" and k.kick == "proteus-dispatcher.service"
     keys = [x for x in ui_logic.KNOBS if ui_logic.KNOBS[x].group == "gates"]
     cf = [x for x in keys if "CF" in x or "LIVECHECK" in x]
@@ -657,3 +657,38 @@ def test_isolation_pinhole_knobs_take_ipv4_addresses_or_nothing():
             assert ui_logic.validate_knob(key, ok)[0], (key, ok)
         for bad in ("fd00::1", "172.16.1.0/24", "999.1.1.1", "172.16.1.50;reboot", "nas.lan"):
             assert not ui_logic.validate_knob(key, bad)[0], (key, bad)
+
+
+def _drain_view(slot="proton-1", **over):
+    import dispatcher_logic
+    kv = {"ID": "r1", "SLOT": slot, "TRIGGER": "playability", "PHASE": "probation",
+          "DRAIN_AT": "1000", "SINCE": "1100", "OUTCOME": "promoted",
+          "DEADLINE": "2900", "RETURN": "on", **over}
+    return {slot: dispatcher_logic.parse_drain_marker(kv, slot)}
+
+
+def test_drain_summary_names_the_phase_and_the_missing_checks():
+    d = ui_logic.drain_summary(_drain_view(), 1200, {"proton-1": ["play"]})
+    assert d == {"proton-1": {"phase": "probation", "trigger": "playability",
+                              "outcome": "promoted", "since": 1100, "deadline": 2900,
+                              "returns": True, "missing": ["play"]}}
+
+
+def test_drain_summary_leaves_out_an_expired_marker():
+    assert ui_logic.drain_summary(_drain_view(), 2900, {}) == {}
+
+
+def test_drain_summary_uses_the_drain_start_while_draining():
+    view = _drain_view(PHASE="draining", SINCE="", OUTCOME="")
+    d = ui_logic.drain_summary(view, 1200, {})["proton-1"]
+    assert (d["phase"], d["since"], d["missing"]) == ("draining", 1000, [])
+
+
+def test_slot_summary_carries_playability_drain_and_provisional():
+    s = ui_logic.slot_summary("proton-1", {"PROVISIONAL": "speed,canary,<b>"}, {}, None, False, 0.0,
+                              playability={"PLAYABLE": "no"}, drain={"phase": "draining"})
+    assert s["playable"] is False
+    assert s["drain"] == {"phase": "draining"}
+    assert s["provisional"] == ["speed", "canary"], "only known reasons reach the page"
+    plain = ui_logic.slot_summary("proton-1", {}, {}, None, False, 0.0)
+    assert (plain["playable"], plain["drain"], plain["provisional"]) == (None, None, [])

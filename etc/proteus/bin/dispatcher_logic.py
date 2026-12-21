@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import glob
 import ipaddress
+import json
 import logging
 import os
 import re
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Callable, Iterable
 
 log = logging.getLogger("dispatcher")
 
@@ -558,12 +559,15 @@ def parse_get_element_mark(text: str, key: str) -> int | None:
     return int(raw, 16) if raw.startswith("0x") else int(raw)
 
 
-def build_status_snapshot(pins: dict, counters: dict, now: float) -> dict:
+def build_status_snapshot(pins: dict, counters: dict, now: float,
+                          away: dict[str, str] | None = None) -> dict:
     """Build the JSON-serializable status snapshot published for the web UI.
 
     `pins` is {ip: (slot, expiry_epoch_s)}; already-expired entries (expiry
     <= now) are dropped rather than surfaced with a negative/zero ttl_s.
-    `counters` is {slot: flow_count}, published verbatim.
+    `counters` is {slot: flow_count}, published verbatim. `away` is
+    {ip: home slot} for the hosts a drain moved off their slot, which return
+    once it is verified.
     """
     return {
         "generated_at": int(now),
@@ -572,4 +576,345 @@ def build_status_snapshot(pins: dict, counters: dict, now: float) -> dict:
             for ip, (slot, exp) in sorted(pins.items()) if exp > now
         ],
         "flow_counts": dict(counters),
+        "away": dict(sorted((away or {}).items())),
     }
+
+
+# --- graceful rotation: drain, probation, and return ---------------------------
+#
+# A slot is live, draining (its rotation is running), or in probation (the
+# rotation ended and the exit under judgement is not yet verified). The
+# rotation unit writes DRAIN_DIR/<slot>.marker; the dispatcher closes a marker
+# by writing <slot>.done with the marker's ID. Every file is KEY=value text
+# with one writer, parsed here and never sourced. The full design is in
+# architecture.md, "Drain, probation, and return during a rotation".
+
+# No marker may claim a slot for longer than this past `now`. The defaults of
+# DRAIN_MAX_S (2820) and PROBATION_MAX_S (1800) both sit below it, so only a
+# larger override, a corrupt file, or a clock stepped far back reaches it, and
+# each resolves to "slot live".
+DRAIN_HARD_MAX_S = 3600
+# A marker more than this far in the future came from a clock that has since
+# been stepped back. Five minutes absorbs NTP slew and a small step.
+DRAIN_FUTURE_SLACK_S = 300
+# How long the warmup passes must have been good on the exit under judgement
+# before it counts as warm: two passes of the 10 s timer.
+PROBATION_WARM_S = 20
+# The latency ring must hold this many samples of the new exit. Fewer means
+# the score still leans on the default for a missing term.
+PROBATION_MIN_LAT_SAMPLES = 2
+
+DRAIN_PHASES = ("draining", "probation")
+DRAIN_OUTCOMES = ("", "promoted", "all-fail", "killed")
+
+
+@dataclass(frozen=True)
+class DrainMarker:
+    """One parsed DRAIN_DIR/<slot>.marker. An integer that is missing or
+    does not parse is None here, and drain_phase reports the marker invalid."""
+    id: str
+    slot: str
+    trigger: str
+    phase: str
+    drain_at: int | None
+    since: int | None
+    outcome: str
+    deadline: int | None
+    return_on: bool
+
+
+def _read_kv(path: str) -> dict[str, str] | None:
+    """KEY=value lines of `path`, or None when it cannot be read."""
+    kv: dict[str, str] = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if "=" in line and not line.startswith("#"):
+                    k, v = line.split("=", 1)
+                    kv[k] = v
+    except (OSError, UnicodeDecodeError):
+        return None
+    return kv
+
+
+def _int_or_none(value: str | None) -> int | None:
+    try:
+        return int(value) if value not in (None, "") else None
+    except ValueError:
+        return None
+
+
+def parse_drain_marker(kv: dict[str, str], slot: str) -> DrainMarker | None:
+    """A DrainMarker from a marker's fields, or None when the file is
+    malformed: no ID, a SLOT that names another slot, or an integer field
+    with text in it that does not parse. SINCE may be empty (it is while the
+    rotation drains); drain_phase judges the rest."""
+    marker_id = kv.get("ID", "")
+    if not marker_id or kv.get("SLOT", slot) != slot:
+        return None
+    ints: dict[str, int | None] = {}
+    for key in ("DRAIN_AT", "SINCE", "DEADLINE"):
+        raw = kv.get(key, "")
+        ints[key] = _int_or_none(raw)
+        if raw != "" and ints[key] is None:
+            return None
+    return DrainMarker(
+        id=marker_id, slot=slot, trigger=kv.get("TRIGGER", ""),
+        phase=kv.get("PHASE", ""), drain_at=ints["DRAIN_AT"],
+        since=ints["SINCE"], outcome=kv.get("OUTCOME", ""),
+        deadline=ints["DEADLINE"],
+        # Only an explicit "on" lets the dispatcher move hosts back. A garbled
+        # value then skips the return and causes no unwanted re-pin.
+        return_on=kv.get("RETURN", "") == "on")
+
+
+def load_drain_markers(drain_dir: str) -> dict[str, DrainMarker]:
+    """Every parseable marker in drain_dir, open or closed, by slot name.
+
+    The glob skips dot files, so a writer's temporary file is never read
+    half-written. Unreadable and malformed markers are left out, which makes
+    their slot live: a corrupt file must never exclude a slot.
+    """
+    out: dict[str, DrainMarker] = {}
+    for path in sorted(glob.glob(f"{glob.escape(drain_dir)}/*.marker")):
+        slot = os.path.basename(path)[:-len(".marker")]
+        kv = _read_kv(path)
+        if kv is None:
+            continue
+        marker = parse_drain_marker(kv, slot)
+        if marker is not None:
+            out[slot] = marker
+    return out
+
+
+def load_drain_done(drain_dir: str) -> dict[str, tuple[str, str]]:
+    """(ID, RESULT) of every readable <slot>.done in drain_dir, by slot."""
+    out: dict[str, tuple[str, str]] = {}
+    for path in glob.glob(f"{glob.escape(drain_dir)}/*.done"):
+        kv = _read_kv(path)
+        if kv and kv.get("ID"):
+            out[os.path.basename(path)[:-len(".done")]] = (kv["ID"], kv.get("RESULT", ""))
+    return out
+
+
+def open_drain_markers(markers: dict[str, DrainMarker],
+                       done: dict[str, tuple[str, str]]) -> dict[str, DrainMarker]:
+    """The markers no .done closes. A .done closes only the marker whose ID
+    it carries, so a new rotation (a new ID) is open again at once."""
+    return {s: m for s, m in markers.items()
+            if s not in done or done[s][0] != m.id}
+
+
+def load_drain_view(drain_dir: str) -> dict[str, DrainMarker]:
+    """Open markers by slot name; a missing directory gives {}."""
+    return open_drain_markers(load_drain_markers(drain_dir),
+                              load_drain_done(drain_dir))
+
+
+def drain_phase(marker: DrainMarker, now: int) -> str:
+    """"invalid", "expired", "draining" or "probation".
+
+    Invalid counts as absent, so a clock step or a corrupt field resolves to
+    "slot live", and expiry ends an exclusion without anyone writing a file.
+    """
+    if marker.drain_at is None or marker.deadline is None:
+        return "invalid"
+    if marker.phase not in DRAIN_PHASES or marker.outcome not in DRAIN_OUTCOMES:
+        return "invalid"
+    if marker.phase == "probation" and marker.since is None:
+        return "invalid"
+    if marker.drain_at > now + DRAIN_FUTURE_SLACK_S:
+        return "invalid"
+    if marker.since is not None and marker.since > now + DRAIN_FUTURE_SLACK_S:
+        return "invalid"
+    if marker.deadline > now + DRAIN_HARD_MAX_S:
+        return "invalid"
+    if now >= marker.deadline:
+        return "expired"
+    return marker.phase
+
+
+def excluded_slots(view: dict[str, DrainMarker], now: int) -> dict[str, str]:
+    """Slot name -> "draining" or "probation", for the slots new clients avoid."""
+    out: dict[str, str] = {}
+    for slot, marker in view.items():
+        phase = drain_phase(marker, now)
+        if phase in DRAIN_PHASES:
+            out[slot] = phase
+    return out
+
+
+def prefer_not_excluded(candidates, excluded: dict[str, str],
+                        usable: Callable[[str], bool] | None = None) -> list:
+    """The members of `candidates` (tuples that start with the slot name)
+    that are not excluded; failing that, those in probation; failing that,
+    all of them.
+
+    A new exit that is still unverified beats one about to be rebuilt, and
+    any exit beats none, so a drain can narrow a pick but never empty it.
+
+    `usable(name)` says whether a slot can carry traffic at all (the
+    dispatcher passes "not degraded"). A tier is taken only when at least one
+    of its members is usable, because a degraded exit passes no traffic and
+    is worse than a healthy one that is draining. Members that are merely
+    failing a check (cf or playability) are usable, so new clients still
+    avoid a rotating slot while such a slot exists. Without `usable`, every
+    slot counts as usable.
+    """
+    candidates = list(candidates)
+    ok = usable or (lambda _name: True)
+    live = [c for c in candidates if c[0] not in excluded]
+    if any(ok(c[0]) for c in live):
+        return live
+    probation = [c for c in candidates if excluded.get(c[0]) == "probation"]
+    if any(ok(c[0]) for c in probation):
+        return probation
+    return candidates
+
+
+def exit_epoch(health_dir: str, name: str) -> int:
+    """When the slot's current exit took over (rotate-slot.sh writes it as
+    soon as vpnns-up.sh returns), or 0 when that is not known."""
+    kv = _read_kv(f"{health_dir}/.exit-epoch.{name}")
+    value = _int_or_none(kv.get("EPOCH")) if kv else None
+    return value if value is not None and value > 0 else 0
+
+
+def _fresh_score(health_dir: str, name: str, now: int) -> SlotScore | None:
+    s = load_slot_score(f"{health_dir}/{name}.state")
+    if s is None or s.status == "degraded" or now - s.updated_at > SCORE_FRESH_SECONDS:
+        return None
+    return s
+
+
+def has_good_target(instances: Iterable[tuple[str, int]], excluded: dict[str, str],
+                    health_dir: str, now: int) -> bool:
+    """Whether some slot outside `excluded` is failing no check: a fresh,
+    non-degraded score, cf ok when that is required, and playable.
+
+    pick_distributed keeps such a slot through every one of its filters (cf
+    ok first, then playable, then the floor among those), and prefer_not_excluded
+    has already removed the excluded ones, so a client swept off a rotating
+    slot lands on a slot that is failing no check.
+    """
+    for name, _mark in instances:
+        if name in excluded or _fresh_score(health_dir, name, now) is None:
+            continue
+        if CF_REQUIRED and not is_cf_clean(health_dir, name):
+            continue
+        if is_playable(health_dir, name, now):
+            return True
+    return False
+
+
+def drain_sweep_marks(instances: Iterable[tuple[str, int]], excluded: dict[str, str],
+                      health_dir: str, now: int) -> set[int]:
+    """Marks of the excluded slots, or none when there is no good slot to move
+    their clients to: then the clients stay where they are, as before."""
+    instances = list(instances)
+    marks = {m for n, m in instances if n in excluded}
+    if not marks or not has_good_target(instances, excluded, health_dir, now):
+        return set()
+    return marks
+
+
+def load_checks_enabled(health_dir: str) -> dict[str, bool]:
+    """Which checks slot-warmup.sh runs, from its .checks-enabled file.
+
+    Only an explicit "off" waives a check, and a missing or unreadable file
+    requires both: an exit is then held to every check, and the probation
+    deadline bounds the cost of that.
+    """
+    kv = _read_kv(f"{health_dir}/.checks-enabled") or {}
+    return {"playability": kv.get("PLAYABILITY") != "off",
+            "livecheck": kv.get("LIVECHECK") != "off"}
+
+
+def probation_verdict(health_dir: str, marker: DrainMarker, now: int,
+                      instances: Iterable[tuple[str, int]],
+                      excluded: dict[str, str]) -> tuple[bool, list[str]]:
+    """Whether the exit a probation judges is verified, and the names of the
+    checks it still misses ("warm", "score", "play", "cf", in that order).
+
+    Every check looks only at evidence gathered on that exit: the warm passes
+    since it took over, a playability fetch that began after it, and a
+    Cloudflare verdict no older than the exit epoch. A verdict from the exit
+    before it would otherwise vouch for one nobody has looked at.
+    """
+    name = marker.slot
+    since = marker.since if marker.since is not None else now
+    missing: list[str] = []
+    state = _read_kv(f"{health_dir}/{name}.state") or {}
+
+    ok_since = _int_or_none(state.get("OK_SINCE"))
+    last_pass = _int_or_none(state.get("LAST_PASS_AT"))
+    scored_at = _int_or_none(state.get("SCORE_UPDATED_AT"))
+    samples = _int_or_none(state.get("LAT_SAMPLES"))
+    warm = (state.get("STATUS") == "ok"
+            and ok_since is not None and last_pass is not None
+            and last_pass - max(ok_since, since) >= PROBATION_WARM_S
+            and scored_at is not None and now - scored_at <= SCORE_FRESH_SECONDS
+            and samples is not None and samples >= PROBATION_MIN_LAT_SAMPLES)
+    if warm and marker.outcome == "promoted":
+        # The health record must be the new exit's own: slot-warmup.sh resets
+        # it when the epoch changes and records which epoch it describes.
+        warm = _int_or_none(state.get("EXIT_EPOCH")) == since
+    if not warm:
+        missing.append("warm")
+
+    try:
+        score = float(state.get("COMPOSITE_SCORE", ""))
+    except ValueError:
+        score = None
+    if score is None or score < SCORE_FLOOR:
+        # The floor is soft, as in pick_distributed: when no live slot reaches
+        # it (a WAN problem lowers them all), it says nothing about this exit.
+        floor_reachable = any(
+            (s := _fresh_score(health_dir, n, now)) is not None and s.score >= SCORE_FLOOR
+            for n, _m in instances if n not in excluded and n != name)
+        if score is None or floor_reachable:
+            missing.append("score")
+
+    checks = load_checks_enabled(health_dir)
+    if checks["playability"]:
+        pl = _read_kv(f"{health_dir}/.playability-state.{name}") or {}
+        started = _int_or_none(pl.get("STARTED_AT"))
+        if pl.get("PLAYABLE") != "yes" or started is None or started < since:
+            missing.append("play")
+
+    if CF_REQUIRED:
+        if checks["livecheck"]:
+            cf = _read_kv(f"{health_dir}/.cf-state.{name}") or {}
+            at = _int_or_none(cf.get("AT"))
+            if cf.get("CF_CLEAN") != "yes" or at is None or at < exit_epoch(health_dir, name):
+                missing.append("cf")
+        elif not is_cf_clean(health_dir, name):
+            missing.append("cf")
+
+    return (not missing, missing)
+
+
+def load_ledger(path: str) -> dict[str, dict[str, int]]:
+    """The dispatcher's return ledger: source address -> {"home": mark,
+    "at": epoch}. A missing or unparseable file gives {}, and a malformed row
+    is dropped; a lost row only means one host is not moved back."""
+    try:
+        with open(path) as f:
+            doc = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    out: dict[str, dict[str, int]] = {}
+    for src, row in doc.items():
+        try:
+            ipaddress.IPv4Address(src)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        home, at = row.get("home"), row.get("at")
+        if type(home) is int and type(at) is int:
+            out[src] = {"home": home, "at": at}
+    return out

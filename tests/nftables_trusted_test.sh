@@ -116,7 +116,11 @@ nft_parses() {   # <file> <label>
   assert_eq "$([ "${skuids:-0}" -gt 0 ] && echo yes || echo no)" yes \
       "$label: meta skuid names replaced with a numeric placeholder before parsing ($skuids substitutions)"
 
-  if unshare -rn nft -c -f "$tmp" 2>"$err"; then
+  # `queue` needs the kernel's NFQUEUE support, which some containers lack.
+  if ! unshare -rn nft -c -f - 2>"$err" <<<'table inet t { chain c { queue num 0 bypass; }; }' \
+     && ! grep -qi 'cache initialization' "$err"; then
+    echo "  - SKIPPED nft -c ($label): this kernel does not accept a queue rule ($(tr '\n' ' ' <"$err" | cut -c1-100))"
+  elif unshare -rn nft -c -f "$tmp" 2>"$err"; then
     assert_eq ok ok "$label: unshare -rn nft -c accepts the ruleset with wg-udm absent"
   elif grep -qi 'cache initialization' "$err"; then
     echo "  - SKIPPED nft -c ($label): this environment cannot build a netlink cache even inside unshare -rn ($(tr '\n' ' ' <"$err" | cut -c1-100))"

@@ -1,0 +1,20 @@
+[Unit]
+Description=Load the proteus failsafe firewall before the main ruleset
+# Placed like Debian's nftables.service (early, before network-pre.target) and
+# before nftables.service itself, so a successful main load, which starts with
+# "flush ruleset", replaces the failsafe table. See proteus-nft-failsafe.sh.
+DefaultDependencies=no
+Wants=network-pre.target
+Before=nftables.service network-pre.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+# PROTEUS_CLIENT_IFACE, to keep repair SSH off the client side. Optional:
+# without the file the failsafe still loads, with SSH from every private source.
+EnvironmentFile=-/etc/proteus/proteus.env
+RemainAfterExit=yes
+ExecStart=/etc/proteus/bin/proteus-nft-failsafe.sh
+
+[Install]
+WantedBy=sysinit.target

@@ -28,6 +28,7 @@ _apply_defaults() {
     # Secure default: the admin panel is mgmt-only unless explicitly opened up.
     : "${UI_CLIENT_VLAN_ACCESS:=no}"
     : "${PROTON_COUNTRY:=US}"
+    PROTON_COUNTRY=${PROTON_COUNTRY^^}
     : "${STREAMING_MIN_MBPS:=25}"
     : "${NFT_REVERT_SECONDS:=900}"
     : "${UI_PORT:=8443}"
@@ -113,6 +114,10 @@ validate_config() {
         || { die "MGMT_CIDR and CLIENT_VLAN_CIDR must not overlap"; return 1; }
     [[ "$SLOT_COUNT" =~ ^[0-9]+$ ]] && (( SLOT_COUNT >= 1 && SLOT_COUNT <= 9 )) \
         || { die "SLOT_COUNT must be an integer 1-9 (got '$SLOT_COUNT')"; return 1; }
+    [[ "$PROTON_COUNTRY" =~ ^[A-Z]{2}$ ]] \
+        || { die "PROTON_COUNTRY must be a two-letter country code such as CH (got '$PROTON_COUNTRY')"; return 1; }
+    [[ "$STREAMING_MIN_MBPS" =~ ^[0-9]{1,3}$ ]] && (( 10#$STREAMING_MIN_MBPS >= 1 && 10#$STREAMING_MIN_MBPS <= 500 )) \
+        || { die "STREAMING_MIN_MBPS must be an integer 1-500 (got '$STREAMING_MIN_MBPS')"; return 1; }
     [[ "$UI_PORT" =~ ^[0-9]+$ ]] && (( UI_PORT >= 1024 && UI_PORT <= 65535 )) \
         || { die "UI_PORT must be an integer 1024-65535 (got '$UI_PORT')"; return 1; }
     return 0

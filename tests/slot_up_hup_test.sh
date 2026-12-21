@@ -51,10 +51,13 @@ echo "\$* state=\$state" >> "$WORK/systemctl.log"
 exit 0
 EOF
 chmod +x "$WORK/stub/"*
+# The system's own program: a wrapper script earlier on PATH would need more
+# than the stripped PATH below gives it.
+real_tool() { local d; for d in /usr/bin /bin; do [[ -x "$d/$1" ]] && { echo "$d/$1"; return; }; done; command -v "$1"; }
 # The real tools the script needs; no systemctl (nor python3: without it
 # trusted.py's lookup fails, which the script treats as "no trusted ranges").
 for t in awk cat chmod date dirname grep mkdir mktemp rm tr xargs; do
-    ln -s "$(command -v "$t")" "$WORK/tools/$t"
+    ln -s "$(real_tool "$t")" "$WORK/tools/$t"
 done
 printf '[Interface]\nPrivateKey = x\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = y\nAllowedIPs = 0.0.0.0/0\nEndpoint = 192.0.2.3:51820\n' \
     > "$WORK/wg.conf"

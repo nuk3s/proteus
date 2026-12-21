@@ -52,6 +52,15 @@ tmp=$(mktemp); printf 'UI_PORT=9443\n' >> "$tmp"; cat install/tests/fixtures/goo
 ( load_config "$tmp" && validate_config ) 2>/dev/null && r=ok || r=fail
 assert_eq "$r" "ok" "UI_PORT 9443 accepted"; rm -f "$tmp"
 
+echo "validate_config: the exit country and the minimum speed"
+for case in "PROTON_COUNTRY=CH ok" "PROTON_COUNTRY=ch ok" "PROTON_COUNTRY=Switzerland fail" \
+            "STREAMING_MIN_MBPS=1 ok" "STREAMING_MIN_MBPS=0 fail" "STREAMING_MIN_MBPS=501 fail" \
+            "STREAMING_MIN_MBPS=2.5 fail"; do
+    tmp=$(mktemp); { cat install/tests/fixtures/good.conf; echo "${case% *}"; } > "$tmp"
+    ( load_config "$tmp" && validate_config ) 2>/dev/null && r=ok || r=fail
+    assert_eq "$r" "${case#* }" "${case% *} -> ${case#* }"; rm -f "$tmp"
+done
+
 echo "ip helpers: pure-bash IPv4 math (preflight runs before python3 is installed)"
 ip_in_cidr 172.16.1.5 172.16.1.0/24 && r=ok || r=fail; assert_eq "$r" ok   "ip inside /24"
 ip_in_cidr 10.0.0.1   172.16.1.0/24 && r=ok || r=fail; assert_eq "$r" fail "ip outside /24"

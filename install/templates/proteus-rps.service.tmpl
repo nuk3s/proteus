@@ -1,0 +1,15 @@
+[Unit]
+Description=Spread proteus NIC receive work over every CPU (RPS)
+# The script handles every NIC backed by a device, so it needs no default
+# route. RPS settings live in sysfs and are lost at every reboot, so this unit
+# applies them at each boot.
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/etc/proteus/bin/proteus-rps.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

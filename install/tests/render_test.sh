@@ -66,4 +66,31 @@ echo "render: proteus.env carries PROTEUS_UI_PORT"
 grep -q '^PROTEUS_UI_PORT=8443$' "$STAGE/proteus.env" && r=ok || r=fail
 assert_eq "$r" ok "PROTEUS_UI_PORT rendered"
 
+rm -rf "$STAGE"
+
+echo "render: a different site's config leaves no trace of the example site"
+# A subshell that unsets the optional keys, because load_config fills in only
+# what is unset and good.conf set them above.
+STAGE=$(mktemp -d)
+( unset SLOT_COUNT DNS_UPSTREAMS UNBOUND_UPSTREAM PROTON_COUNTRY STREAMING_MIN_MBPS UI_CLIENT_VLAN_ACCESS
+  load_config install/tests/fixtures/other-site.conf && validate_config && render_all "$STAGE" ) \
+    && r=ok || r=fail
+assert_eq "$r" ok "other-site.conf validates and renders"
+n=0
+for f in "$STAGE"/*; do
+    n=$((n+1))
+    # 10.0.0.0/8 is the RFC 1918 block, not an address of the example site.
+    hits=$(sed -E 's/^[[:space:]]*[#;].*//; s/[[:space:]]#.*//; s#10\.0\.0\.0/8##g' "$f" \
+        | grep -nE 'ens18|ens19|172\.16\.1\.|10\.0\.0\.|dns-6|\bUS\b' || true)
+    assert_eq "$hits" "" "$(basename "$f"): no value of the example site in an active line"
+done
+(( n >= 20 )) && r=ok || r=fail
+assert_eq "$r" ok "sanity: checked $n rendered files"
+for want in PROTEUS_PROTON_COUNTRY=CH PROTEUS_STREAMING_MIN_MBPS=10 PROTEUS_CLIENT_IFACE=enp4s0 \
+            PROTEUS_CLIENT_VLAN_CIDR=10.77.0.0/22 PROTEUS_MGMT_CIDR=192.168.50.0/24; do
+    assert_eq "$(grep -cxF "$want" "$STAGE/proteus.env")" 1 "proteus.env has $want"
+done
+grep -q 'enp3s0' "$STAGE/nftables.conf" && grep -q 'enp4s0' "$STAGE/nftables.conf" && r=ok || r=fail
+assert_eq "$r" ok "the ruleset names this site's interfaces"
+
 rm -rf "$STAGE"; summary

@@ -21,7 +21,7 @@ Trusted traffic arriving on `wg-udm` (see Trusted-VLAN egress below) takes the s
 
 The dispatcher re-reads the slot list on SIGHUP (rotate-slot.sh sends one after every promotion, vpnns-up.sh and vpnns-down.sh whenever a live slot comes up or stops). The handler only sets a flag; the reload happens at the next pick or janitor pass, because the handler can fire while the dispatcher already holds its own lock (see `_install_signal_handlers` in `dispatcher.py`). Two re-reads cover a lost signal. The janitor (every 60 s) re-reads the list itself, so a slot that comes back with no SIGHUP is used again within a minute; a read that finds no slot at all is ignored there. And while the list is empty (the only slot, or every slot, restarting), each new flow is dropped, so a new flow re-reads it too, at most once a second.
 
-The janitor also drains the map entries of a slot that has stopped or been removed: those lead to the slot's blackhole sentinel, and a pinned client would hang until its pin expired. It waits until two passes in a row find no state file for the mark, since a restart is gone for a few seconds only, and it only ever removes live-slot marks (0x1-0x63, never the DNS tunnel's). A degraded slot's entries are evicted too, on the first pass.
+The janitor also drains the map entries of a slot that has stopped or been removed: those lead to the slot's blackhole sentinel, and a pinned client would hang until its pin expired. It waits until two passes in a row find no state file for the mark, since a restart is gone for a few seconds only, and it only ever removes live-slot marks (0x1-0x63, never the DNS tunnel's). A degraded slot's entries are evicted too, on the first pass. A slot whose rotation is running is handled by a separate drain step, which moves the slot's entries to another slot before the promotion rebuilds the slot (see "Drain, probation, and return during a rotation" below).
 
 Return traffic follows the ct state established,related accept on the forward chain.
 
@@ -93,14 +93,20 @@ challenge is what a client on a bad exit actually experiences. So:
   all five, patreon three, udemy two. udemy left the default basket on
   2026-09-04: it challenges about 90% of Proton exits and flags rejected and
   accepted candidates at the same rate, so it costs a probe per exit and tells
-  the two apart no better than a coin. `PROTEUS_CF_TIER` ("Require cf ok" in
-  the UI) decides what a canary verdict does. With `mandatory`, the default,
+  the two apart no better than a coin. Exits in other countries were not part of
+  these tests, and the default basket fits some of them badly: in one test on
+  2026-12-21, Patreon challenged all 8 servers tried in Canada and all 8 tried in
+  the Netherlands. A canary that blocks every one of 8 or more exits in 24 hours
+  is set aside, so a later rotation can pass there. Where too few exits
+  pass, set `PROTEUS_CF_TIER=advisory` or replace the list. `PROTEUS_CF_TIER` ("Require the
+  Cloudflare check" in the UI) decides what a canary verdict does. With `mandatory`, the default,
   every active canary gates and "cf ok" is required. With `advisory` the
-  canaries run and the badges show, but nothing acts on them: the gate does not
+  canaries run and the UI shows the results, but nothing acts on them: the gate does not
   reject on a canary, mint does not steer by canary results, the dispatcher
   keeps flagged slots eligible, and a live check never rotates on a canary.
-  Set it in the UI or in `proteus-local.env`: `rotate-slot.sh` and
-  `reputation-probe.sh` do not read `proteus.env`.
+  Set it in the UI or in `proteus-local.env`: `reputation-probe.sh` does not read
+  `proteus.env`, and `rotate-slot.sh` takes only the exit country and the minimum
+  speed from it.
 - `slot-warmup.sh` re-runs the canaries and every custom check on
   promoted slots (one slot every 20 passes, offset from the streaming check).
   It rotates a slot after two consecutive failures of a canary or a mandatory
@@ -133,8 +139,9 @@ challenge is what a client on a bad exit actually experiences. So:
   `slot-warmup.sh` and the UI read the state that `systemctl is-active` prints
   for `proteus-rotate-slot@<slot>.service`, because it exits 3 for a running
   oneshot unit.
-- The web UI shows `cf ok`, `cf N flagged` or `cf unchecked` on each tunnel
-  card. With cf ok required, a banner shows when no running tunnel is cf ok.
+- The web UI shows the Cloudflare result of each exit, and a flagged exit gives
+  the number of sites that flagged it. The line at the top of the page says when
+  no exit passes every check.
 - A Cloudflare managed challenge on an operator's custom check is shown and
   recorded as `challenge`, but it does not fail the exit and it does not rotate
   the slot. A browser passes that page. On 2026-10-10 one site's own challenge
@@ -190,6 +197,35 @@ challenge is what a client on a bad exit actually experiences. So:
   Cloudflare's trace endpoint by IP literal, in the background. It writes
   `LIVE_EXIT_IP` and `EGRESS_AT` to `<slot>.egress` in the health directory.
   A failed reading writes an empty IP, and the card then shows `EXIT_IP`.
+- `proton-mint` draws by distance first. Proton's `Score` for a server grows
+  with its distance from the caller of the Proton API and with its load.
+  Proteus reaches the API and the slot servers over the same uplink, so the
+  city whose servers have the best (lowest) median score is normally the one
+  nearest the point where that uplink reaches the internet. That point is the
+  exit of the router's VPN tunnel when the router sends the gateway's own
+  traffic through one. The draw applies the ledger rules below in
+  that city first and moves to the next city only when the first has no
+  known-good or untried server left. A server whose last failure is at least
+  six hours old is retried by distance too: on a rotation's first three
+  attempts it comes right after the eligible servers of its own group (a city's
+  Ultra servers form one group and its other servers a second), and on later
+  attempts after every city's, so after at most three attempts that end in a
+  verdict, the draw goes to proven or untried servers in any city first. Fresher failures and the banned ranges come last,
+  oldest failure first wherever it is, so retries spread over the fleet.
+  Within a city, Ultra servers go before the rest, but an Ultra server does
+  not pull the draw to a farther city. `dns-6` has no ledger, so it takes a
+  random server from the nearest city's first group, other than the one it is
+  leaving. On one gateway, slots drawn in distant cities without this rule had
+  ping times of 54-84 ms, while a server in the nearest city answered in 23 ms.
+- Proton's streaming flag is a preference. When the exit country has at least
+  `PROTEUS_MINT_POOL_TARGET` (20) usable entry IPs with the flag, only those are
+  candidates. With fewer, the country's other servers become candidates too,
+  except Secure Core servers (which add a second hop) and Tor servers (whose
+  exits many sites block), and the log says so. Every rule above then runs
+  twice: the draw works through the flagged servers first, city by city, and
+  reaches the rest only when no known-good or untried flagged server is left. A
+  flagged server that failed recently keeps its place in the retry order.
+  `proton-mint --no-streaming` ignores the flag.
 - Every verdict lands in `/etc/proteus/state/exit-ledger.jsonl`, keyed by exit
   and entry IP. `proton-mint` uses it: load is a filter, not a ranking; odd
   rotation attempts explore servers with no history until the known-good pool
@@ -208,10 +244,12 @@ challenge is what a client on a bad exit actually experiences. So:
   fewer exits than slots met the standard in 24 h the standard is "not
   attainable" and canary-triggered live rotations pause. When a rotation
   exhausts its verdict attempts it ends all-fail and the current exit stays.
-  With cf ok required, a candidate that fails a canary is never promoted. A flagged slot then keeps
+  With cf ok required, a candidate that fails a canary is never promoted, except
+  by the initial mint (see "Rotation lifecycle"). A flagged slot then keeps
   its place with no new clients, and the next confirmed flag after the cooldown
   starts the next attempt. A promotion writes the verdict its gate observed:
-  flagged when a canary challenged or blocked it (possible only in advisory),
+  flagged when a canary challenged or blocked it (possible only in advisory, or
+  on a provisional exit),
   cf ok when every active canary was clean, unchecked when one was unreachable.
 - In a staging attempt, between the handshake and the egress probe,
   `rotate-slot.sh` runs `proton-agent`, a proteus command that presents the
@@ -255,11 +293,15 @@ LAST_ROT_TRIGGER_AT=<unix-ts>
 
 `COMPOSITE_SCORE` runs from 0 to 100. A degraded slot scores 0. A healthy slot gets latency points (30 minus 0.1 per ms of median latency, minimum 0), jitter points (20 minus 0.5 per ms of MAD, minimum 0), throughput points (0.3 per Mbps, up to 100 Mbps) and loss points (20 minus 2 per percent of lossy passes, minimum 0). The score is those points as a percentage of their maximum, which is 100 with the default weights. `etc/proteus/bin/scoring.sh` holds the formula.
 
-A pass is lossy when every try fails, when only a retry succeeds, or when the first try takes more than 1000 ms to connect. A connect that slow means a lost SYN and a retransmit. `LOSS_PCT` in the health file is the percentage of lossy passes among the last 60 (10 min), from `/run/proteus-slot-health/proton-N.loss-history`. The median and the MAD do not show this loss, because each lost packet is one slow sample among normal ones. A rotation deletes the loss history, so the new exit starts clean.
+A pass is lossy when every try fails, when only a retry succeeds, or when the first try takes more than 1000 ms to connect. A connect that slow means a lost SYN and a retransmit. `LOSS_PCT` in the health file is the percentage of lossy passes among the last 60 (10 min), from `/run/proteus-slot-health/proton-N.loss-history`. The median and the MAD do not show this loss, because each lost packet is one slow sample among normal ones. A rotation deletes the loss history, and the first warmup pass on the new exit deletes the latency and loss histories and restarts the fail streak, so the new exit starts clean (see `gotchas.md`, "Health history resets per exit").
+
+The health file also carries three fields for the drain described below. `OK_SINCE` is the start of the current run of passes that reached the exit, and it is empty after an `all_fail`. `EXIT_EPOCH` is the second at which the exit that the history describes took over, and `LAT_SAMPLES` is the number of latency samples in the ring.
 
 Throughput comes from a 25 MB download. Each slot gets a regular probe about every 50 min. A probe that moves 1 MB or less (a connect timeout or an error page) gives no reading, and the last good value stays. `THROUGHPUT_AT` is the time of the last good reading. A rotation writes the throughput that its streaming gate measured to `.tp-seed.proton-N`, and the next warmup pass uses it as the new exit's value. A slot with no reading (empty `THROUGHPUT_AT`: after a boot, or after a rotation that could not measure) scores 0 Mbps and gets an early probe. One such slot is probed every 20 passes, at pass 5 of 20, which no other heavy probe uses.
 
-`dispatcher.py` picks a slot for each new client via `pick_distributed`. The rules apply in this order: cf ok first, then playable. Next is the health floor (`SCORE_FLOOR`, default 70): only slots that score at least 70 take new clients. When no slot reaches 70, for example when a WAN problem lowers every slot at once, the floor does not apply to that pick. Of the slots left, it takes those within `SPREAD_BAND` (default 40) of the current best — "slots that don't suck" — and assigns the **least-loaded** of those by current pin count, tie-breaking toward the higher score. This fans clients out across the strong slots (spreading bandwidth and handing each a distinct exit IP) instead of piling everyone onto the single top-scored slot. If no slot has a fresh score it falls back to a healthy random pick; if all are DEGRADED it rides the full pool with a warning. Only real client-VLAN sources are pinned (`is_pinnable_source` drops stray 0.0.0.0/off-VLAN packets). Existing sticky-map entries are unaffected (a source already pinned to slot N stays until its pin TTL expires or the janitor evicts it because the slot degraded or stopped).
+The regular probes run one at a time, one every 60 passes (10 min), whatever the number of slots, so they use about 3.6 GB a day. With five slots that gives the 50 min above. `PROTEUS_THROUGHPUT_CHECK=off` in `proteus-local.env` stops them. The last reading then stays until a rotation measures the next exit. The early probe of a slot with no reading still runs, because an empty reading scores 0 Mbps and would leave the slot below the health floor described next.
+
+`dispatcher.py` picks a slot for each new client in two steps. First it leaves out the slots that are draining or in probation, as long as another slot that is not degraded remains (see "Drain, probation, and return during a rotation"); the narrowed list is what `pick_distributed` and both fallbacks below see. Then `pick_distributed` applies its rules in this order: cf ok first, then playable. Next is the health floor (`SCORE_FLOOR`, default 70): only slots that score at least 70 take new clients. When no slot reaches 70, for example when a WAN problem lowers every slot at once, the floor does not apply to that pick. Of the slots left, it takes those within `SPREAD_BAND` (default 40) of the current best — "slots that don't suck" — and assigns the **least-loaded** of those by current pin count, tie-breaking toward the higher score. This fans clients out across the strong slots (spreading bandwidth and handing each a distinct exit IP) instead of piling everyone onto the single top-scored slot. If no slot has a fresh score it falls back to a healthy random pick; if all are DEGRADED it rides the full pool with a warning. Only real client-VLAN sources are pinned (`is_pinnable_source` drops stray 0.0.0.0/off-VLAN packets). Existing sticky-map entries are unaffected (a source already pinned to slot N stays until its pin TTL expires, the janitor evicts it because the slot degraded or stopped, or the drain step moves it off a slot whose rotation is running).
 
 Effect: a transient ALL_FAIL window on one slot stops affecting NEW clients within ~10s of the warmup detecting it, and load spreads across the healthy slots as clients connect.
 
@@ -335,7 +377,9 @@ shipped default list is empty.
 
 When `FAIL_STREAK >= ROT_THRESHOLD` (default 5 ≈ 50s of solid failure) and the per-slot cooldown has elapsed (default 300s), `slot-warmup.sh` invokes `systemctl start --no-block proteus-rotate-slot@proton-N.service`. The cooldown prevents mint-storms when a slot is borderline. The 50s threshold is intentionally above the ~25-35s cold-window so a transient cold-catch doesn't trigger a rotation — only a slot that's been failing through multiple warmup passes (and presumably the dispatcher has already DEGRADED it for live traffic) gets evicted.
 
-The rotation itself is the same code path as the daily timer — mint, stage, probe, promote — so the auto-trigger is just a faster heartbeat for "this exit is broken, find a new one" without waiting for the next scheduled rotation.
+The rotation itself is the same code path as the daily timer — mint, stage, probe, promote — so the auto-trigger is just a faster heartbeat for "this exit is broken, find a new one" without waiting for the next scheduled rotation. One difference is that a health rotation skips the drain's settle wait before the promotion, because the old exit is already failing and waiting would only delay the recovery.
+
+While the slot's rotation unit is already running, the trigger is held: `slot-warmup.sh` writes no trigger file, starts nothing, and leaves `LAST_ROT_TRIGGER_AT` unchanged, and it logs `tier-2 rotation not triggered: a rotation is running`. A trigger file written at that point would stay behind and label the next rotation as a health rotation. The fail streak and the status are still recorded, because the dispatcher reads them while the slot drains.
 
 ## DNS — dedicated tunnel
 
@@ -362,7 +406,7 @@ Per-netns resolv.conf files (`/etc/netns/ns-proton-N/resolv.conf`) still point a
 
 ## Rotation lifecycle
 
-`proteus-rotate-slot@proton-N.timer` (daily + 12h jitter, persistent) → `rotate-slot.sh N`:
+`proteus-rotate-slot@proton-N.timer` (daily + 12h jitter, persistent) → `rotate-slot.sh N`. Before the first attempt, and after the check for the rotation-paused flag, the script marks the slot as draining, so the dispatcher gives the slot no new clients and moves its clients to another slot (see "Drain, probation, and return during a rotation" below). Then:
 
 1. For attempt in 1..8 (verdict attempts; at most 14 iterations in total):
    1. `proton-mint --slot proton-N-s --out-dir /etc/proteus/wg/proton/auto` → writes a fresh WG config using a brand-new keypair and a Proton API-registered peer selection.
@@ -371,11 +415,15 @@ Per-netns resolv.conf files (`/etc/netns/ns-proton-N/resolv.conf`) still point a
    4. Egress probe: `ip netns exec ns-proton-N-s curl https://1.1.1.1/cdn-cgi/trace --retry 3 --retry-all-errors --retry-delay 2 --max-time 12`, parsing the exit IP out of the `ip=` line. The URL is an IP literal so the probe needs no resolver: a staging namespace resolves through the tunnel it is testing, and on some exits that resolver does not answer, which used to fail the probe on name resolution and burn the whole retry budget for a reason unrelated to the exit. (It replaced `checkip.amazonaws.com` on 2026-09-04.)
    5. `reputation-probe.sh ns-proton-N-s` — tiered verdict.
    6. Pass → `break`; Fail → cleanup staging (`vpnns-down.sh proton-N-s`, `rm` config), sleep, retry.
-2. If no passer after 8 verdict attempts (or 14 iterations, or the 25-minute deadline) → log + exit 2. Old slot untouched.
+2. If no passer after 8 verdict attempts (or 14 iterations, or the 25-minute deadline) → log + exit 2. Old slot untouched. The EXIT trap puts the slot on probation with the outcome `all-fail`, and a run that is stopped or fails part-way gets the outcome `killed`.
 3. On passer:
-   1. `vpnns-up.sh proton-N <new_conf>` — replace the live slot in place. Same fwmark/table/transit means `@vpn_dispatch` entries are still valid. During the sub-second rebuild the slot's traffic hits the blackhole sentinel and is dropped silently (clients retransmit into the rebuilt tunnel), never routed out the uplink.
-   2. `systemctl kill --kill-who=main --signal=HUP proteus-dispatcher.service` — re-read state (pool names haven't changed, just endpoint). `--kill-who=main` because the default, `all`, also signals the dispatcher's `nft` children and its `routeguard.sh` ExecStartPre, which SIGHUP kills.
-   3. Prune old `/etc/proteus/wg/proton/auto/proton-N-*.conf` except the two most recent.
+   1. Wait until `PROTEUS_DRAIN_SETTLE_S` (30 s) have passed since the drain began, so the dispatcher has moved the slot's clients. The wait is skipped for a health rotation and for a degraded slot.
+   2. `vpnns-up.sh proton-N <new_conf>` — rebuild the live slot. `vpnns-up.sh` deletes the slot's namespace and creates it again around the new config, so every connection still on the slot breaks at this point (see `gotchas.md`, "Long-lived flows still break at a promotion"). The fwmark, the routing table, and the transit addresses stay the same, so map entries on the mark stay valid. During the sub-second rebuild the slot's traffic hits the blackhole sentinel and is dropped silently, never routed out the uplink.
+   3. Write `EPOCH=<now>` to `/run/proteus-slot-health/.exit-epoch.proton-N` (also with the drain off), then put the slot on probation with the outcome `promoted` and the same second as `SINCE`.
+   4. `systemctl kill --kill-who=main --signal=HUP proteus-dispatcher.service` — re-read state (the pool names have not changed, only the endpoint). `--kill-who=main` because the default, `all`, also signals the dispatcher's `nft` children and its `routeguard.sh` ExecStartPre, which SIGHUP kills.
+   5. Prune old `/etc/proteus/wg/proton/auto/proton-N-*.conf` except the two most recent.
+
+**The initial mint's fallback**: a slot of a new install has no old exit to keep, so a strict all-fail would leave it with no tunnel. The installer therefore runs its first mint with `PROTEUS_INITIAL_MINT=1`. The variable has an effect only when the slot has neither a state file nor a stable config link, and `rotate-slot.sh` ignores it in the overlay file, so no scheduled, manual, or health rotation can use the fallback. While the attempts run, the script holds on to the best rejected candidate that had a working tunnel. An exit that was only too slow ranks above one that failed the reputation probe. Among those, the one with the fewest failed mandatory checks (blocks and errors together) wins, then the one with the higher known throughput, and on a tie the earlier one. A candidate that ended in a transient failure, or on which no site answered, is not eligible. When no candidate passes, the held one is promoted. Its `.meta` file gets the line `PROVISIONAL=` with one or more of the reasons `speed`, `canary`, `youtube`, and `check` (any other mandatory check). The ledger keeps the gate's `fail`, and the promotion is recorded as `fail` as well, so the exit never counts as known-good. The Cloudflare verdict file says what the gate saw. The slot skips the drain, because it has no clients. The next strict promotion rewrites `.meta` without the line.
 
 **Endpoint-collision dedup**: after mint, `rotate-slot.sh` parses the new
 config's `Endpoint = X.X.X.X:51820` line and compares against
@@ -401,16 +449,76 @@ a per-rotation client pubkey.
 
 **Why 5 rotation attempts per timer fire**: mint latency is ~2-4s, handshake ~1-3s, probes ~5-15s. Five attempts is ~2 minutes worst-case, which is well inside `RandomizedDelaySec=12h`. Gives tolerance to a bad-reputation exit without aborting the daily rotation entirely.
 
+## Drain, probation, and return during a rotation
+
+A promotion rebuilds the slot's namespace around the new exit (see "Rotation lifecycle"), so every connection still on the slot breaks at that moment, and a client pinned to the slot comes back with a new exit IP. A rotation therefore drains its slot first. The dispatcher gives the slot no new clients and moves the slot's clients to a slot that fails no check. After the rotation ends, it keeps new clients away until the exit the slot now holds has passed the same checks as the other slots, and then it moves the clients back. `operations.md`, "Drain, probation, and return", has the files, the journal lines, and the knobs.
+
+### States and files
+
+A slot is in one of three states. It is live in normal service, draining while its rotation unit runs, and in probation after the rotation ends, until the dispatcher verifies the slot's exit or a deadline passes. A slot that is draining or in probation is called excluded. Every end of a rotation leads to probation: a promotion (outcome `promoted`), a run that found no promotable candidate and kept the old exit (`all-fail`), and a run that was stopped or failed part-way (`killed`). The old exit after an all-fail is judged like a new one, because it may be the exit that failed a check and triggered the rotation.
+
+The state lives in small `KEY=value` files under `/run/proteus/drain` (override `PROTEUS_DRAIN_DIR`). Each file has one writer, is replaced through a temporary file and a rename, and is parsed rather than sourced. `/run` is tmpfs, so a reboot leaves every slot live.
+
+- `<slot>.marker` belongs to the rotation unit. `rotate-slot.sh` writes it as draining once the run has passed the pause check, and rewrites it as probation when the run ends: at the promotion, in its EXIT trap, or, after a SIGKILL, through the unit's `ExecStopPost=-/etc/proteus/bin/drainlib.sh --finish %i`. systemd gives `ExecStopPost` the run's `INVOCATION_ID`, so it finishes only the marker of its own run; a start that stopped at the pause check cannot end the drain of a manual run outside systemd. Its fields are `ID` (the unit's `INVOCATION_ID`, or `<epoch>-<pid>` for a run outside systemd), `SLOT`, `TRIGGER`, `PHASE`, `DRAIN_AT`, `SINCE` (the second at which the new exit took over after a promotion, or at which the run ended when the old exit stayed), `OUTCOME`, `DEADLINE`, and `RETURN`. The shell functions that write and read it are in `etc/proteus/bin/drainlib.sh`.
+- `<slot>.done` belongs to the dispatcher. It closes the marker whose `ID` it carries, with `RESULT=verified` or `RESULT=expired`. A new rotation writes a marker with a new `ID`, so an old `.done` never closes it.
+- `/run/proteus/drain-ledger.json` (mode 0600, outside the drain directory) also belongs to the dispatcher. It records each client host that was moved off an excluded slot, with the mark of that home slot, so that the host can be moved back.
+
+A marker stops excluding its slot at its `DEADLINE` without any write. The deadline is 2820 s after the drain began while the slot drains (the unit's 45-minute start timeout plus 120 s), and 1800 s after `SINCE` in probation. The dispatcher also ignores a marker that fails to parse or that names a time too far ahead (`DRAIN_AT` or `SINCE` more than 300 s in the future, or `DEADLINE` more than 3600 s away), so a corrupt file or a clock step leaves the slot live.
+
+### New clients
+
+`pick()` removes the excluded slots from the candidate list before `pick_distributed` and its two fallbacks see it (`prefer_not_excluded` in `dispatcher_logic.py`). When every candidate is excluded, it keeps the slots in probation, and when that leaves none it keeps them all, because an unverified new exit is better than one about to be rebuilt, and any exit is better than a dropped flow. A group of candidates counts only when at least one of its slots is not degraded, because a degraded exit passes no traffic. When every slot that is not draining is degraded, for example during a Proton outage that left the other slots in probation after an all-fail rotation, the healthy draining slot stays in the list and `pick_distributed` chooses it. A slot that only fails a check (cf or playability) is not degraded, so new clients still avoid a rotating slot while such a slot exists. The filter costs one `stat` of the drain directory per decision, and the files are read again only when the directory changes. A failure in the filter keeps the full list, so a broken file costs the drain and never a flow.
+
+### The sweep
+
+While a slot is excluded and another slot is a good target, the drain step deletes every `@vpn_dispatch` entry on the excluded slot's mark, then every `@source_pin` entry on it. A good target is a slot that is not excluded, is not degraded, has a score at most 120 s old, is cf ok when the Cloudflare tier is mandatory, and is playable, so it survives every filter of `pick_distributed`. The next new connection from a swept host goes back to the queue, and `pick()` places it on a slot that fails no check. The destinations go first because the ruleset reads `@source_pin` first: a host whose pin went first would, for a moment, reach its known destinations through the draining slot without passing the queue.
+
+Before it deletes the pins, the step adds a ledger row for each pinned host whose marker says `RETURN=on`. A host that already has a row keeps it, so a host moved off two slots in turn still returns to the first, and no row is added once the ledger holds 256 rows (the size of `@source_pin`). Destination entries, including all trusted traffic from `wg-udm`, are never recorded; their next connections are placed per destination as usual. When no slot is a good target, nothing is swept, so the slot's clients stay on it as they did before the drain existed, and only new clients avoid it.
+
+### The probation verdict
+
+For each slot in probation, `probation_verdict` in `dispatcher_logic.py` checks four conditions, and its log line names the ones still missing.
+
+- `warm`: the health file says `STATUS=ok`; the time from the later of `OK_SINCE` and `SINCE` to the last pass is at least 20 s; the score is at most 120 s old; the latency ring holds at least two samples (`LAT_SAMPLES`); and after a promotion, the health file's `EXIT_EPOCH` equals `SINCE`, so the samples come from the new exit.
+- `score`: the composite score reaches `SCORE_FLOOR` (70), unless no slot that is not excluded has a fresh score at the floor either.
+- `play`: a `PLAYABLE=yes` verdict from a fetch that started at or after `SINCE`. The condition is waived when `slot-warmup.sh` reports `PLAYABILITY=off` in `.checks-enabled`.
+- `cf`: when the Cloudflare tier is mandatory, `CF_CLEAN=yes` written at or after the slot's exit epoch. The rotation gate writes its canary verdict for the same server right after the promotion, and that verdict satisfies the condition. With `PROTEUS_LIVECHECK=off`, the condition falls back to the ordinary cf ok rule.
+
+When all four hold, the dispatcher writes `.done` with `RESULT=verified`, and new clients may use the slot again. At the deadline it writes `RESULT=expired` with a warning that names what was missing. New clients may then use the slot again, but no host is moved back to it.
+
+### The return
+
+A ledger row is kept while its home slot is excluded. Once the home is verified, the drain step looks up the host's pin. A host with no pin left, or one already pinned to its home, is left alone, and any other host loses its pin and gets a new one on the home mark. The row is then dropped. Rows whose home expired, lost its marker, or left the slot list, and rows older than `PROTEUS_PIN_TTL_S`, are dropped without a move, and `pick()` places those hosts like any other. Open connections keep the exit they have through conntrack, and only new connections follow the pin.
+
+### Cadence and restarts
+
+The janitor thread wakes every second. It still runs its full pass every 60 s, counted from the end of the previous pass, because the drain of a stopped slot (`_drainable_marks`) compares two reads that far apart. Between passes it runs only the drain step: at once when the drain directory changes, and every 5 s while a marker is open, so a probation is judged within seconds of passing. The full pass runs the drain step before its own eviction, so the hosts of a slot that degraded mid-drain are recorded before the eviction removes their pins. The markers, the `.done` files, and the ledger are files, so a restarted dispatcher carries on where the old one stopped.
+
+### The rotation and the warmup
+
+`rotate-slot.sh` writes the draining marker after it reads the trigger and checks the pause flag, so a paused run leaves no marker. It sends no SIGHUP for the marker, because the janitor notices the change within a second. Before the promotion it waits until `PROTEUS_DRAIN_SETTLE_S` (30 s) have passed since the drain began, so the dispatcher has moved the slot's clients before the namespace is rebuilt. Most rotations take minutes, so the wait is usually zero. As soon as `vpnns-up.sh` returns, the script writes the exit epoch and rewrites the marker as probation with that second as `SINCE`.
+
+`slot-warmup.sh` ties its health data to the exit it measured:
+
+- A warm pass that started before the exit epoch straddled the promotion, so it is dropped. An epoch later than the current time is a clock stepped back past the promotion, not a promotion, so the pass is written; otherwise the slot's health would stay frozen until the clock caught up. The first pass on a new exit restarts the fail streak, clears `OK_SINCE`, and deletes the latency and loss histories, so the verdict counts only samples of the new exit.
+- A playability fetch is not started while the slot's rotation unit runs. Its result is discarded when the exit changed during the fetch: the unit started, the exit IP in the slot's `.meta` file changed, or the exit epoch moved past the start of the fetch (an epoch in the future is a clock step and discards nothing). Each verdict carries `STARTED_AT` and `EXIT_IP`.
+- A slot in probation gets up to three quick playability fetches, 60 s apart, once a warm pass has reached the exit, because its round-robin turn can be about 17 minutes away with five slots. They stop once a fresh `PLAYABLE=yes` exists, and they count toward the existing two-failure rule for playability rotations. A playability check does not rotate a promoted exit in its first 10 minutes on probation, because a YouTube block often clears by itself. Rotations started by a playability check or a live check are also at least an hour apart per slot, with one exception: a promoted exit that fails twice in a row in probation may be replaced 10 minutes after it took over (`PROTEUS_PLAYABILITY_PROBATION_RETRY`), and an extra fetch runs at that point to decide it. A rotation that kept the old exit (all-fail or killed) waits the full hour, so a search that found no playable server is not repeated early.
+- Each pass writes `.checks-enabled`, so the dispatcher knows which checks are switched off.
+
+The drain changes no ruleset, route, or blackhole sentinel. The dispatcher only deletes map entries and re-pins a host to the mark of a verified slot in its list, so the kill switch and fail-closed dispatch work as before. `PROTEUS_DRAIN=off` turns the drain off from the next rotation.
+
 ## Stickiness vs rotation — why they coexist cleanly
 
-Both sticky maps (`@source_pin`: `saddr → mark`, `@vpn_dispatch`: `daddr → mark`) map to a **mark**, not to an endpoint. Rotation replaces the endpoint (WG peer) associated with a mark but leaves the mark itself alone. So, taking the destination map as the example:
+Both sticky maps (`@source_pin`: `saddr → mark`, `@vpn_dispatch`: `daddr → mark`) map to a **mark**, not to an endpoint. Rotation replaces the endpoint (WG peer) associated with a mark but leaves the mark itself alone. When nothing is swept (`PROTEUS_DRAIN=off`, or no other slot is a good target), the entries survive the rotation. Taking the destination map as the example:
 
 - A flow to destination D got mark 3 this morning, went through the proton-3 slot.
 - Midday, proton-3 rotates to a new Proton exit. `@vpn_dispatch[D] = 3` is untouched.
 - A new flow to D this afternoon still maps to mark 3 → now goes out the new exit.
 - Same destination, same slot, but a different IP on the exit side — the user's per-destination consistency is preserved semantically (same "lane") without pinning to a specific exit IP.
 
-Conntrack provides the mid-stream safety: if a long-lived flow exists when the map entry expires, `meta mark set ct mark` in `prerouting_mangle` restores the mark from the flow's own ct state.
+With the drain on, the dispatcher deletes the slot's entries before the promotion and re-pins the moved hosts once the new exit is verified. The stable mark is what lets the return be a plain re-pin to the same mark.
+
+Conntrack keeps an open flow on its slot when the map entry expires or is swept: `meta mark set ct mark` in `prerouting_mangle` restores the mark from the flow's own ct state. That does not carry a flow across a promotion, because the rebuild replaces the slot's namespace (see `gotchas.md`, "Long-lived flows still break at a promotion").
 
 ## Web UI
 

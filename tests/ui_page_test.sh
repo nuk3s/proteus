@@ -29,27 +29,70 @@ assert_eq "$r" ok "and it is a POST"
 
 # A generated pairing cannot be reissued identically, and renderKnobs()
 # replaceChildren()s the pane it is displayed in. The poll fires every five
-# seconds and "save ranges" sits directly above "generate pairing", so without
+# seconds and "Save ranges" sits directly above "Generate configuration", so without
 # this guard an operator who corrects a range loses the configuration.
 grep -qF 'if(!knobsDrawn&&!pairingShown)' "$PAGE" && r=ok || r=fail
 assert_eq "$r" ok "a displayed pairing suppresses the settings redraw"
-grep -qF '"done, hide this"' "$PAGE" && r=ok || r=fail
+grep -qF 'el("button",null,"Done, hide this")' "$PAGE" && r=ok || r=fail
 assert_eq "$r" ok "and the operator's own action is what clears it"
 
-# cf ok is a setting: the page words the advisory case and hides the all-flagged
-# banner there. A rename would otherwise pass every other check.
-grep -qF 'cf ok is not required, so this tunnel still takes new clients.' "$PAGE" && r=ok || r=fail
-assert_eq "$r" ok "the flagged badge tooltip has an advisory wording"
-grep -qF 'std.tier!=="advisory"&&px.length' "$PAGE" && r=ok || r=fail
-assert_eq "$r" ok "the no-cf-ok banner is gated on the mandatory tier"
+# The Cloudflare check is a setting: in advisory a flag must not read as if the
+# exit were out of use. A rename would otherwise pass every other check.
+grep -qF 'The Cloudflare check is not required, so this exit still takes new devices.' "$PAGE" && r=ok || r=fail
+assert_eq "$r" ok "the flagged tooltip has an advisory wording"
+grep -qF 'const takesNew=s=>passes(s)&&!tooLow(s);' "$PAGE" && r=ok || r=fail
+assert_eq "$r" ok "an exit below the health floor does not count as taking new devices"
+grep -qF '!(flagged(s)&&!advisory())' "$PAGE" && r=ok || r=fail
+assert_eq "$r" ok "a flagged exit counts as out of use only in the mandatory tier"
 grep -qF 'std.attainable&&std.tier!=="advisory"' "$PAGE" && r=ok || r=fail
-assert_eq "$r" ok "the not-attainable banner is gated on the mandatory tier"
+assert_eq "$r" ok "the few-exits-pass note is gated on the mandatory tier"
 
 # The card shows the measured egress IP, and the mint-time IP until one lands.
 grep -qF 'const ip=s.live_exit_ip||s.exit_ip;' "$PAGE" && r=ok || r=fail
-assert_eq "$r" ok "the tunnel card prefers the live egress IP"
-grep -qF '"cf ok not required":"cf ok required"' "$PAGE" && r=ok || r=fail
-assert_eq "$r" ok "the summary bar says whether cf ok is required"
+assert_eq "$r" ok "the exit lane prefers the live egress IP"
+grep -qF '"not required":"required"' "$PAGE" && r=ok || r=fail
+assert_eq "$r" ok "the facts line says whether the Cloudflare check is required"
+
+# The panel must work with no internet access and under its own CSP, so the
+# page may load nothing: the font is embedded, and the CSP allows only that.
+grep -qE '(src|href)="https?://|@import|url\((https?:|//)' "$PAGE" && r=present || r=absent
+assert_eq "$r" absent "the page loads nothing from another host"
+grep -qF 'url(data:font/woff2;base64,' "$PAGE" && r=ok || r=fail
+assert_eq "$r" ok "the font is embedded"
+grep -qF "font-src data:;" "$ROOT/etc/proteus/bin/proteus-ui" && r=ok || r=fail
+assert_eq "$r" ok "and the CSP allows an embedded font only"
+grep -qF 'SIL Open Font License' "$PAGE" && r=ok || r=fail
+assert_eq "$r" ok "the font's licence notice travels with it"
+
+# Every trigger the backend records has a wording in the history table.
+for trig in install scheduled manual health playability cf-canary cf-block custom-check dns-latency; do
+  grep -qE "[{,\"[:space:]]$trig\"?:\"" "$PAGE" && r=ok || r=fail
+  assert_eq "$r" ok "the history has words for the trigger $trig"
+done
+# Every setting group the schema can carry has a page to appear on.
+python3 -c '
+import re, sys
+sys.path.insert(0, sys.argv[2])
+import ui_logic
+page = open(sys.argv[1]).read()
+ids = set(re.findall(r"\[\"([a-z-]+)\",\"[A-Z]", page.split("const SECTIONS=")[1].split(";")[0]))
+sys.exit(bool({k.group for k in ui_logic.KNOBS.values()} - ids - {"udm"}))' \
+  "$PAGE" "$ROOT/etc/proteus/bin" && r=ok || r=fail
+assert_eq "$r" ok "every setting group has a page"
+
+# A gateway can have a single exit, and the dispatcher keeps using it.
+assert_eq "$(grep -c 'alone(s)?' "$PAGE")" "2" "an exit with no other to take over is not said to take no devices"
+
+# A rotation that the gateway refuses must say so, and every field has a name.
+grep -qF '"Not started: "+failed[s.name]' "$PAGE" && r=ok || r=fail
+assert_eq "$r" ok "a refused rotation shows the reason in the lane"
+assert_eq "$(python3 - "$PAGE" <<'PY'
+import re, sys
+js = open(sys.argv[1]).read()
+made = re.findall(r'(?:const )?(\w+)=el\("(?:input|select)"', js)
+print(sum(1 for v in set(made) if v != "s" and not re.search(rf'\b{v}\.setAttribute\("aria-label"', js)))
+PY
+)" "0" "every input the page builds has a label"
 
 # Syntax check. The page has no build step, so an error here would otherwise
 # reach the gateway and blank the panel for everyone.

@@ -56,7 +56,7 @@ echo "a live peer records its handshake age"
 printf 'PUBKEY=\t%s\n' "$(( $(date +%s) - 30 ))" > "$FIX/wg-out"
 assert_eq "$(run_block "$NORMAL")" "done" "the pass continues"
 assert_close "$(age)" 30 2 "age is seconds since the handshake"
-assert_eq "$(ui_age)" "30" "and the UI reads back the same number"
+assert_eq "$(ui_age)" "$(age)" "and the UI reads back the same number"
 
 echo "a second field that is not a number does not abort the pass"
 # The regression: `[[ $x -gt 0 ]]` evaluates $x as arithmetic, so a bare word is

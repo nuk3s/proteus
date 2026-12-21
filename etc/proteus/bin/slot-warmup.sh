@@ -63,6 +63,12 @@ LOSS_WINDOW_SAMPLES=60
 # to a few GB. (EVERY_N=60 passes x 10s = one slot probed per 10 min, cycling
 # 5 slots -> each ~every 50 min.)
 THROUGHPUT_EVERY_N_PASSES=60
+# One probe runs every 10 min whatever the number of slots, about 3.6 GB a day.
+# off (any value but on) stops these regular probes. A slot with no reading yet
+# still gets its one early probe (pick_unmeasured_slot), because an empty
+# reading scores 0 Mbps and would keep the slot below the dispatcher's health
+# floor. After that the last reading stays, until a rotation measures the next exit.
+THROUGHPUT_CHECK="${PROTEUS_THROUGHPUT_CHECK:-on}"
 THROUGHPUT_TARGET_URL="https://speed.cloudflare.com/__down?bytes=26214400"
 THROUGHPUT_TIMEOUT_S=30
 PASS_COUNTER_FILE="$HEALTH_DIR/.pass-counter"
@@ -99,14 +105,29 @@ PLAYABILITY_TIMEOUT_S=20
 # Two consecutive failures, ~17 min apart, before acting — one transient fetch
 # failure must not rotate a healthy exit.
 PLAYABILITY_FAILS_BEFORE_ROTATE="${PROTEUS_PLAYABILITY_FAILS:-2}"
-# Per-slot floor between playability-triggered rotations. A SUCCESSFUL rotation
-# yields a playable exit by construction (rotate-slot.sh won't promote one that
-# fails the gate), so this only throttles the all-fail case — where no candidate
-# in 5 tries was playable and retrying immediately would just burn Proton API
-# mints for nothing. The stamp file (.live-lastrot.<slot>) is shared with the
+# Per-slot floor between playability-triggered rotations. It mainly throttles
+# the all-fail case, where no candidate was playable and retrying immediately
+# would just burn Proton API mints for nothing. A promoted exit passed the
+# gate's playability check, but YouTube can gate it seconds later; that case
+# gets the shorter PROBATION_RETRY_S below. The stamp file (.live-lastrot.<slot>) is shared with the
 # live checks below, so two different watches cannot rotate one slot twice in
 # quick succession.
 PLAYABILITY_ROT_COOLDOWN="${PROTEUS_PLAYABILITY_ROT_COOLDOWN:-3600}"
+# A slot in probation (its rotation ended and the dispatcher has not verified
+# the new exit yet) needs a playability verdict taken on that exit, and its
+# round-robin turn can be 17 minutes away. So it gets up to PROBATION_PL_MAX
+# quick fetches, PROBATION_PL_GAP_S apart, once a warm pass has succeeded on
+# the new exit (probation_pl_slots). The cap keeps a gated exit from costing a
+# fetch every minute until its deadline.
+PROBATION_PL_GAP_S=60
+PROBATION_PL_MAX=3
+# A promoted exit that fails playability PLAYABILITY_FAILS_BEFORE_ROTATE times
+# in a row in probation never worked, so its slot may rotate again this many
+# seconds after the exit took over, although PLAYABILITY_ROT_COOLDOWN is still
+# running. The wait stays, because the gate sometimes clears within minutes.
+# 0 turns the short retry off.
+PROBATION_RETRY_S="${PROTEUS_PLAYABILITY_PROBATION_RETRY:-600}"
+[[ "$PROBATION_RETRY_S" =~ ^[0-9]+$ ]] || PROBATION_RETRY_S=600
 
 # --- live checks: Cloudflare canaries + custom checks --------------------------
 # The playability watch, generalised. The candidate gate's Cloudflare canaries
@@ -136,6 +157,9 @@ RUN_DIR="${PROTEUS_RUN_DIR:-/run/proteus}"
 # probe(), cf_probe_canary, cf_canaries, custom_checks and the ledger wrappers.
 # shellcheck source=/dev/null
 . "$(dirname "${BASH_SOURCE[0]}")/checklib.sh"
+# drain_field and drain_probation_open: the drain markers rotate-slot.sh writes.
+# shellcheck source=/dev/null
+. "$(dirname "${BASH_SOURCE[0]}")/drainlib.sh"
 
 # shellcheck source=/dev/null
 source /etc/proteus/bin/scoring.sh
@@ -151,25 +175,59 @@ _health_get() {
     awk -F= -v k="$key" '$1==k {print $2; exit}' "$file"
 }
 
+# _exit_epoch <inst>: the second at which the slot's current exit took over
+# (rotate-slot.sh writes it as soon as vpnns-up.sh returns), or nothing when no
+# rotation has promoted since boot.
+_exit_epoch() {
+    local e
+    e=$(awk -F= '$1=="EPOCH" {print $2; exit}' "$HEALTH_DIR/.exit-epoch.$1" 2>/dev/null)
+    [[ "$e" =~ ^[0-9]+$ ]] && printf '%s' "$e"
+    return 0
+}
+
 # Write the slot's health state atomically and (if appropriate) trigger
 # auto-rotation. Args: <inst> <outcome> <latency_ms> [<throughput_mbps>]
-# where outcome is ok|warmed|all_fail. throughput is optional; if missing
-# the previous value is retained.
+# [<started>] where outcome is ok|warmed|all_fail. throughput is optional; if
+# missing the previous value is retained. started is the second the pass began
+# (warm_one); without it the pass is not checked against the exit epoch.
 _update_health() {
-    local inst=$1 outcome=$2 latency_ms=${3:-0} throughput_mbps=${4:-}
+    local inst=$1 outcome=$2 latency_ms=${3:-0} throughput_mbps=${4:-} started=${5:-}
     local file="$HEALTH_DIR/$inst.state"
     local hist_file="$HEALTH_DIR/$inst.lat-history"
     local loss_file="$HEALTH_DIR/$inst.loss-history"
     local now
     now=$(date +%s)
 
-    local prev_streak prev_rot prev_tp prev_tp_at
+    # A pass that began before the current exit took over straddled the
+    # promotion, so it describes neither exit: drop it. An epoch later than
+    # now is no promotion but a clock stepped back past one, and dropping
+    # every pass until the clock caught up would freeze STATUS while the exit
+    # might be dead, so such a pass is written.
+    local epoch
+    epoch=$(_exit_epoch "$inst")
+    if [[ -n "$epoch" && "$started" =~ ^[0-9]+$ ]] && (( started < epoch && epoch <= now )); then
+        return 0
+    fi
+
+    local prev_streak prev_rot prev_tp prev_tp_at prev_ok_since prev_epoch
     prev_streak=$(_health_get "$file" FAIL_STREAK)
     prev_rot=$(_health_get "$file" LAST_ROT_TRIGGER_AT)
     prev_tp=$(_health_get "$file" THROUGHPUT_MBPS)
     prev_tp_at=$(_health_get "$file" THROUGHPUT_AT)
+    prev_ok_since=$(_health_get "$file" OK_SINCE)
+    prev_epoch=$(_health_get "$file" EXIT_EPOCH)
     : "${prev_streak:=0}"
     : "${prev_rot:=0}"
+
+    # The first pass on a new exit starts its history from nothing: the old
+    # exit's fail streak, latency, and loss say nothing about this one, and the
+    # dispatcher's probation verdict counts only this exit's samples. The
+    # throughput value is handled by the rotation's seed below.
+    if [[ "$epoch" != "$prev_epoch" ]]; then
+        prev_streak=0
+        prev_ok_since=""
+        rm -f "$hist_file" "$loss_file"
+    fi
 
     local fail_streak status
     if [[ "$outcome" == "all_fail" ]]; then
@@ -185,11 +243,26 @@ _update_health() {
 
     # Decide whether to trigger auto-rotation BEFORE writing the file so the
     # write captures the new LAST_ROT_TRIGGER_AT.
+    # A slot whose rotation is already running gets no second one: the unit
+    # would not start again anyway, and the trigger file would stay behind and
+    # mislabel the next rotation as health. The streak and the status above
+    # are still recorded, because the dispatcher needs them while it drains.
     local rot_at=$prev_rot
     local triggered=0
     if (( fail_streak >= ROT_THRESHOLD )) && (( now - prev_rot > ROT_COOLDOWN )); then
-        rot_at=$now
-        triggered=1
+        if _rotating "$inst"; then
+            logger -t "$LOG_TAG" "$inst tier-2 rotation not triggered: a rotation is running (fail_streak=$fail_streak)"
+        else
+            rot_at=$now
+            triggered=1
+        fi
+    fi
+
+    # OK_SINCE: the start of the current run of passes that reached the exit.
+    # The dispatcher's probation verdict asks that run to be long enough.
+    local ok_since=""
+    if [[ "$outcome" != "all_fail" ]]; then
+        ok_since=${prev_ok_since:-${started:-$now}}
     fi
 
     # Update latency history. Only first-try ("ok") successes represent
@@ -210,6 +283,8 @@ _update_health() {
     jitter=$(compute_jitter "$hist")
     median_lat=$(compute_median "$hist")
     mad=$(compute_mad "$hist")
+    local lat_samples
+    lat_samples=$(wc -w <<<"$hist" | tr -d ' ')
 
     # Throughput: a value measured this pass wins. Next is the value the
     # rotation measured for a new exit (its seed file, used once). Otherwise
@@ -254,6 +329,9 @@ THROUGHPUT_AT=$tp_at
 LOSS_PCT=$loss_pct
 COMPOSITE_SCORE=$score
 SCORE_UPDATED_AT=$now
+OK_SINCE=$ok_since
+EXIT_EPOCH=$epoch
+LAT_SAMPLES=$lat_samples
 EOF
     mv "$tmp" "$file"
 
@@ -265,11 +343,35 @@ EOF
             # Filename matches proteus-ui-apply's trigger convention (bare
             # slot name under /run/proteus, no "trigger-" prefix) so
             # rotate-slot.sh's single trigger-file read path works for both.
-            mkdir -p /run/proteus && echo health > "/run/proteus/$inst"
+            mkdir -p "$RUN_DIR" && echo health > "$RUN_DIR/$inst"
             systemctl start --no-block "proteus-rotate-slot@$inst.service" || \
                 logger -t "$LOG_TAG" "$inst auto-rotation failed to start"
         fi
     fi
+}
+
+# _probation_retry_due <slot>: true when the slot holds a promoted exit that is
+# still in open probation PROBATION_RETRY_S after it took over. All-fail and
+# killed rotations kept the old exit, so they wait out the full cooldown.
+_probation_retry_due() {
+    local since
+    (( PROBATION_RETRY_S > 0 )) || return 1
+    drain_probation_open "$1" || return 1
+    [[ "$(drain_field "$1" OUTCOME)" == promoted ]] || return 1
+    since=$(drain_field "$1" SINCE)
+    [[ "$since" =~ ^[0-9]+$ ]] && (( $(date +%s) - since >= PROBATION_RETRY_S ))
+}
+
+# _probation_too_early <slot>: true while a promoted exit in open probation has
+# been in place for less than PROBATION_RETRY_S. The quick fetches can fail twice
+# within a minute or two, and that alone must not start the next rotation.
+_probation_too_early() {
+    local since
+    (( PROBATION_RETRY_S > 0 )) || return 1
+    drain_probation_open "$1" || return 1
+    [[ "$(drain_field "$1" OUTCOME)" == promoted ]] || return 1
+    since=$(drain_field "$1" SINCE)
+    [[ "$since" =~ ^[0-9]+$ ]] && (( $(date +%s) - since < PROBATION_RETRY_S ))
 }
 
 # Re-check that a PROMOTED slot can still stream, and rotate it out if not.
@@ -280,13 +382,34 @@ playability_check() {
     local inst=$1 ns="ns-$1"
     local fails_file="$HEALTH_DIR/.playability-fails.$inst"
     local last_rot_file="$HEALTH_DIR/.live-lastrot.$inst"
-    local fails=0 body ok=0
+    local fails=0 body ok=0 started entry_exit_ip epoch
+    # A slot mid-rotation has no stable exit, as in live_check.
+    if _rotating "$inst"; then
+        logger -t "$LOG_TAG" "$inst playability skipped: rotation in progress"
+        return 0
+    fi
     [[ -r "$fails_file" ]] && fails=$(<"$fails_file")
+    # The exit this verdict will describe. The dispatcher accepts a verdict for
+    # a slot in probation only when STARTED_AT is at or after the new exit's
+    # takeover.
+    started=$(date +%s)
+    entry_exit_ip=$(_meta_get "$inst" EXIT_IP)
 
     body=$(ip netns exec "$ns" curl -sL -A "$PLAYABILITY_UA" \
             -H "Accept: text/html,*/*" \
             --max-time "$PLAYABILITY_TIMEOUT_S" --connect-timeout 8 \
             -- "$PLAYABILITY_URL" 2>/dev/null) || true
+    # A rotation that started or promoted during the fetch leaves a result
+    # about an exit the slot may no longer hold. Drop it, with no verdict and
+    # no change to the fails count, as live_check does. An epoch later than
+    # now is a clock step, not a promotion (see _update_health).
+    epoch=$(_exit_epoch "$inst")
+    if _rotating "$inst" \
+       || [[ "$(_meta_get "$inst" EXIT_IP)" != "$entry_exit_ip" ]] \
+       || { [[ -n "$epoch" ]] && (( epoch > started && epoch <= $(date +%s) )); }; then
+        logger -t "$LOG_TAG" "$inst playability discarded: exit changed during the run"
+        return 0
+    fi
     # A fetch that returns nothing at all is a transport problem, not a verdict:
     # the slot may simply be mid-rotation. Treat it like a failure for counting
     # purposes but say so distinctly, so the log doesn't blame the exit's
@@ -308,9 +431,12 @@ playability_check() {
     # every check, including the transient-failure passes that do not yet
     # justify a rotation — a client picking a slot right now cares about the
     # last observation, not about whether we have decided to act on it.
+    # STARTED_AT and EXIT_IP tie the verdict to the exit it measured.
     _write_verdict() {
-        local v=$1 f="$HEALTH_DIR/.playability-state.$inst"
-        printf 'PLAYABLE=%s\nAT=%s\n' "$v" "$(date +%s)" > "$f.tmp" && mv "$f.tmp" "$f"
+        local v=$1 f="$HEALTH_DIR/.playability-state.$inst" ip
+        ip=$(printf '%s' "$entry_exit_ip" | tr -cd '0-9A-Fa-f.:')
+        printf 'PLAYABLE=%s\nAT=%s\nSTARTED_AT=%s\nEXIT_IP=%s\n' "$v" "$(date +%s)" "$started" "$ip" \
+            > "$f.tmp" && mv "$f.tmp" "$f"
     }
 
     if (( ok )); then
@@ -328,12 +454,19 @@ playability_check() {
         logger -t "$LOG_TAG" "$inst playability rotation suppressed (paused)"
         return 0
     fi
+    if _probation_too_early "$inst"; then
+        logger -t "$LOG_TAG" "$inst playability rotation waits: the exit is newer than ${PROBATION_RETRY_S}s"
+        return 0
+    fi
     local now last=0
     now=$(date +%s)
     [[ -r "$last_rot_file" ]] && last=$(<"$last_rot_file")
     if (( now - last < PLAYABILITY_ROT_COOLDOWN )); then
-        logger -t "$LOG_TAG" "$inst playability rotation on cooldown ($((now - last))s < ${PLAYABILITY_ROT_COOLDOWN}s)"
-        return 0
+        if ! _probation_retry_due "$inst"; then
+            logger -t "$LOG_TAG" "$inst playability rotation on cooldown ($((now - last))s < ${PLAYABILITY_ROT_COOLDOWN}s)"
+            return 0
+        fi
+        logger -t "$LOG_TAG" "$inst playability cooldown shortened to ${PROBATION_RETRY_S}s: the promoted exit never verified"
     fi
     echo "$now" > "$last_rot_file.tmp" && mv "$last_rot_file.tmp" "$last_rot_file"
     echo 0 > "$fails_file.tmp" && mv "$fails_file.tmp" "$fails_file"
@@ -345,6 +478,74 @@ playability_check() {
 
 _meta_get() { # <inst> <key> from the display sidecar (untrusted data: read, never sourced)
     awk -F= -v k="$2" '$1==k {print $2; exit}' "$STATE_DIR/$1.meta" 2>/dev/null
+}
+
+# probation_pl_slots <slot_list>: the slots in probation that get a quick
+# playability fetch this pass, one per line. A slot qualifies when its
+# probation is open, it is not rotating again, a warm pass has reached the new
+# exit (STATUS=ok, LAST_PASS_AT >= SINCE, and OK_SINCE set), it has no
+# PLAYABLE=yes verdict started at or after SINCE, and it has had fewer than
+# PROBATION_PL_MAX quick fetches for this marker, the last at least
+# PROBATION_PL_GAP_S ago. Past that cap it still qualifies once the short retry
+# is due (_probation_retry_due) and the exit has failed often enough to rotate:
+# the rotation starts from a failed fetch, and the round-robin turn could be 17
+# minutes away with five slots. STATUS stays ok through the first failed pass, so
+# OK_SINCE, which an all_fail pass clears, is what shows the pass got through;
+# a fetch through a tunnel that just failed three probes would only spend one
+# of the few quick fetches and count a false failure. For a promotion the
+# health file must also describe the new exit (EXIT_EPOCH equal to SINCE). The
+# stamp file .probation-pl.<slot> holds "<marker ID> <count> <epoch of last
+# fetch>".
+probation_pl_slots() {
+    local s since id hf pass status pv st sid n at now fails
+    now=$(date +%s)
+    for s in $1; do
+        drain_probation_open "$s" || continue
+        _rotating "$s" && continue
+        since=$(drain_field "$s" SINCE); id=$(drain_field "$s" ID)
+        [[ "$since" =~ ^[0-9]+$ && -n "$id" ]] || continue
+        hf="$HEALTH_DIR/$s.state"
+        status=$(_health_get "$hf" STATUS); pass=$(_health_get "$hf" LAST_PASS_AT)
+        [[ "$status" == ok && "$pass" =~ ^[0-9]+$ ]] || continue
+        (( pass >= since )) || continue
+        [[ "$(_health_get "$hf" OK_SINCE)" =~ ^[0-9]+$ ]] || continue
+        if [[ "$(drain_field "$s" OUTCOME)" == promoted ]]; then
+            [[ "$(_health_get "$hf" EXIT_EPOCH)" == "$since" ]] || continue
+        fi
+        pv="$HEALTH_DIR/.playability-state.$s"
+        if [[ "$(_health_get "$pv" PLAYABLE)" == yes ]]; then
+            st=$(_health_get "$pv" STARTED_AT)
+            if [[ "$st" =~ ^[0-9]+$ ]] && (( st >= since )); then continue; fi
+        fi
+        sid=""; n=0; at=0
+        [[ -r "$HEALTH_DIR/.probation-pl.$s" ]] && read -r sid n at _ < "$HEALTH_DIR/.probation-pl.$s"
+        if [[ "$sid" == "$id" ]]; then
+            [[ "$n" =~ ^[0-9]+$ ]] || n=0
+            [[ "$at" =~ ^[0-9]+$ ]] || at=0
+            if (( n >= PROBATION_PL_MAX )); then
+                fails=0
+                [[ -r "$HEALTH_DIR/.playability-fails.$s" ]] && fails=$(<"$HEALTH_DIR/.playability-fails.$s")
+                [[ "$fails" =~ ^[0-9]+$ ]] && (( fails >= PLAYABILITY_FAILS_BEFORE_ROTATE )) || continue
+                [[ -f "$STATE_DIR/rotation-paused" ]] && continue
+                _probation_retry_due "$s" || continue
+            fi
+            (( now - at >= PROBATION_PL_GAP_S )) || continue
+        fi
+        echo "$s"
+    done
+    return 0
+}
+
+# probation_pl_bump <slot>: count one quick fetch against the slot's marker.
+# A new marker ID starts the count again.
+probation_pl_bump() {
+    local s=$1 id sid="" n=0 at f
+    id=$(drain_field "$s" ID)
+    [[ -n "$id" ]] || return 0
+    f="$HEALTH_DIR/.probation-pl.$s"
+    [[ -r "$f" ]] && read -r sid n at _ < "$f"
+    [[ "$sid" == "$id" && "$n" =~ ^[0-9]+$ ]] || n=0
+    printf '%s %s %s\n' "$id" "$((n + 1))" "$(date +%s)" > "$f.tmp" && mv "$f.tmp" "$f"
 }
 
 # --- live egress IP (per-slot) ----------------------------------------------
@@ -797,7 +998,9 @@ warm_one() {
     local inst=$1 run_tp=${2:-0}
     local ns=ns-$inst
     local out="" latency_ms=0 connect_s=""
-    local throughput_mbps=""
+    local throughput_mbps="" started
+    # _update_health drops the pass if a promotion lands after this second.
+    started=$(date +%s)
 
     # Multi-probe per pass (existing behavior).
     for try in 1 2 3; do
@@ -843,10 +1046,10 @@ warm_one() {
 
                 if (( try > 1 )); then
                     logger -t "$LOG_TAG" "$inst try=$try (warmed) lat=${latency_ms}ms $out"
-                    _update_health "$inst" warmed "$latency_ms" "$throughput_mbps"
+                    _update_health "$inst" warmed "$latency_ms" "$throughput_mbps" "$started"
                 else
                     logger -t "$LOG_TAG" "$inst lat=${latency_ms}ms $out"
-                    _update_health "$inst" ok "$latency_ms" "$throughput_mbps"
+                    _update_health "$inst" ok "$latency_ms" "$throughput_mbps" "$started"
                 fi
                 return
                 ;;
@@ -854,7 +1057,7 @@ warm_one() {
         sleep 1
     done
     logger -t "$LOG_TAG" "$inst ALL_FAIL last=$out"
-    _update_health "$inst" all_fail
+    _update_health "$inst" all_fail "" "" "$started"
 }
 
 # Keep the dedicated DNS tunnel (dns-6) warm too. It's not in the rotating
@@ -932,6 +1135,13 @@ agent_slots() {
     printf '%s' "${out# }"
 }
 
+# regular_tp_slot <pass> <slot_list>: the slot whose regular throughput probe is
+# due this pass, or nothing.
+regular_tp_slot() {
+    [[ "$THROUGHPUT_CHECK" == on ]] || return 0
+    pick_throughput_slot "$1" "$THROUGHPUT_EVERY_N_PASSES" "$2"
+}
+
 # One-slot entrypoint for proteus-livecheck@<slot>.service. A canary basket can
 # take minutes, so the live check runs as its own unit rather than inside the
 # 10s warmup pass, which systemd cannot start again until the previous one
@@ -961,7 +1171,7 @@ for state in /etc/proteus/state/proton-*.state; do
 done
 slot_list=${slot_list# }
 
-tp_slot=$(pick_throughput_slot "$pass_counter" "$THROUGHPUT_EVERY_N_PASSES" "$slot_list")
+tp_slot=$(regular_tp_slot "$pass_counter" "$slot_list")
 
 # Same round-robin picker (it is generic despite the name), offset by 10 passes
 # so a playability fetch and a 25MB throughput pull never land on the same slot
@@ -969,6 +1179,19 @@ tp_slot=$(pick_throughput_slot "$pass_counter" "$THROUGHPUT_EVERY_N_PASSES" "$sl
 pl_slot=""
 if [[ "$PLAYABILITY_CHECK" == "on" ]]; then
     pl_slot=$(pick_throughput_slot "$((pass_counter + 10))" "$PLAYABILITY_EVERY_N_PASSES" "$slot_list")
+fi
+
+# The dispatcher's probation verdict waives a check that is switched off here,
+# so it needs to know which are on. Without this file it requires both.
+{ printf 'PLAYABILITY=%s\nLIVECHECK=%s\n' \
+      "$([[ "$PLAYABILITY_CHECK" == on ]] && echo on || echo off)" \
+      "$([[ "$LIVECHECK" == on ]] && echo on || echo off)" > "$HEALTH_DIR/.checks-enabled.tmp" \
+    && mv "$HEALTH_DIR/.checks-enabled.tmp" "$HEALTH_DIR/.checks-enabled"; } 2>/dev/null
+
+# Slots in probation that get a quick playability fetch (probation_pl_slots).
+pp_slots=""
+if [[ "$PLAYABILITY_CHECK" == "on" ]]; then
+    pp_slots=$(probation_pl_slots "$slot_list")
 fi
 
 # Offset by 5 more passes: throughput fires at pass%60==0, playability at
@@ -1042,6 +1265,16 @@ done
 warm_dns6 &
 # Backgrounded like the rest: a slow YouTube fetch must not delay the pass.
 [[ -n "$pl_slot" ]] && playability_check "$pl_slot" &
+# Quick fetches for slots in probation. The round-robin slot is fetched above,
+# and the throughput slot waits a pass so it never gets two heavy probes at
+# once. A quick fetch counts toward the two-failure rule like any other, and
+# the shared .live-lastrot cooldown, or PROBATION_RETRY_S for a promoted exit
+# that never verified, bounds the rotations it can start.
+for s in $pp_slots; do
+    [[ "$s" == "$pl_slot" || "$s" == "$tp_slot" ]] && continue
+    probation_pl_bump "$s"
+    playability_check "$s" &
+done
 # Not backgrounded here: its own unit, so a long canary run cannot hold the pass
 # open. systemd serialises repeat starts for the same slot by itself.
 for s in $lc_slots; do

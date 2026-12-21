@@ -55,11 +55,20 @@ class Api:
     posts = []
     fail_lists = False
     fail_renew = False
+    # What /vpn/v2 says about the plan, what the saved login says, and the
+    # server list that fetch_server_list returns (an exception is raised).
+    account = {}
+    account_error = False
+    cached_tier = 2
+    refreshes = 0
+    logicals = []
 
 
 async def fake_rest_api_request(session, path, jsondata=None):
     if path == "/vpn/v2":
-        return {"VPN": {"Groups": Api.groups}}
+        if Api.account_error:
+            raise RuntimeError("HTTP 503")
+        return {"VPN": {"Groups": Api.groups, **Api.account}}
     if path.startswith("/vpn/v1/certificate/all"):
         if Api.fail_lists:
             raise RuntimeError("HTTP 503")
@@ -83,6 +92,17 @@ class FakeKeyHandler:
         return pub_pem_of(self.seed)
 
 
+class FakeSession:
+    async def fetch_server_list(self):
+        if isinstance(Api.logicals, Exception):
+            raise Api.logicals
+        return types.SimpleNamespace(logicals=Api.logicals)
+
+    async def fetch_session_data(self):
+        Api.refreshes += 1
+        Api.cached_tier = Api.account["MaxTier"]
+
+
 def install_stubs(monkeypatch):
     """Stub Proton's library for one test; monkeypatch puts the real modules
     back afterwards, so other tests on a box that has the library see it."""
@@ -101,7 +121,11 @@ def install_stubs(monkeypatch):
 
     class ProtonVPNAPI:
         def __init__(self, client_type_metadata=None):
-            self._session_holder = types.SimpleNamespace(session=object())
+            self._session_holder = types.SimpleNamespace(session=FakeSession())
+
+        @property
+        def user_tier(self):
+            return Api.cached_tier
 
         def is_user_logged_in(self):
             return True
@@ -130,12 +154,13 @@ def pm(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "CERT_HISTORY", str(tmp_path / "proton-certs.json"))
     monkeypatch.delenv("PROTEUS_CERT_CHECK_S", raising=False)
     Api.groups, Api.renew_groups, Api.certs, Api.posts = ["vpn-paid", "vpn-ultra"], None, [], []
-    Api.fail_lists = Api.fail_renew = False
+    Api.fail_lists = Api.fail_renew = Api.account_error = False
+    Api.account, Api.cached_tier, Api.refreshes, Api.logicals = {}, 2, 0, []
     return m
 
 
 def args(**kw):
-    base = dict(list=False, sync_certs=False, renew_cert=False, slot=None)
+    base = dict(list=False, sync_certs=False, renew_cert=False, fit=False, slot=None)
     base.update(kw)
     return argparse.Namespace(**base)
 
@@ -264,3 +289,57 @@ def test_renew_cert_exits_3_when_the_new_certificate_cannot_be_saved(pm, monkeyp
     monkeypatch.setattr(pm, "save_cert", broken)
     assert asyncio.run(pm.run(args(renew_cert=True, slot="proton-1"), "6.3.0")) == 3
     assert len(Api.posts) == 1
+
+
+# --- --fit: the account and the country, without minting ------------------------
+
+def logical(entry_ip, flagged=True, country="CH", tier=2):
+    return types.SimpleNamespace(
+        enabled=True, exit_country=country, tier=tier, load=10, city="Zurich", score=1.0,
+        name=country, features={8} if flagged else set(), data={"Features": 8 if flagged else 0},
+        physical_servers=[types.SimpleNamespace(enabled=True, x25519_pk="k", entry_ip=entry_ip)])
+
+
+def fit(pm, capsys, **kw):
+    rc = asyncio.run(pm.run(args(fit=True, country="CH", slots=2, **kw), "6.3.0"))
+    return rc, dict(line.split("=", 1) for line in capsys.readouterr().out.splitlines())
+
+
+def test_fit_prints_the_facts_and_registers_nothing(pm, capsys):
+    Api.account = {"MaxTier": 2, "MaxConnect": 10}
+    Api.logicals = [logical("10.1.0.1"), logical("10.1.0.2", flagged=False), logical("10.9.0.1", country="US")]
+    rc, facts = fit(pm, capsys)
+    assert rc == 0
+    assert facts == {"tier": "2", "max_connections": "10", "tunnels": "3", "country": "CH",
+                     "servers": "2", "servers_streaming": "1", "cities": "Zurich"}
+    assert Api.posts == [] and list(Path(pm.KEYS_DIR).iterdir()) == []
+
+
+def test_fit_reports_a_free_account_even_when_the_server_list_fails(pm, capsys):
+    Api.account, Api.cached_tier = {"MaxTier": 0, "MaxConnect": 1}, 0
+    Api.logicals = RuntimeError("HTTP 503")
+    rc, facts = fit(pm, capsys)
+    assert rc == 2 and facts["tier"] == "0" and "servers" not in facts
+
+
+def test_fit_falls_back_to_the_saved_tier(pm, capsys):
+    Api.account_error = True
+    Api.logicals = [logical("10.1.0.1")]
+    rc, facts = fit(pm, capsys)
+    assert rc == 0 and facts["tier"] == "2" and "max_connections" not in facts
+
+
+def test_fit_refreshes_a_saved_login_that_predates_an_upgrade(pm, capsys):
+    # The mint filters servers by the tier the login saved, so a plan bought
+    # after the login must reach the saved session.
+    Api.account, Api.cached_tier = {"MaxTier": 2}, 0
+    Api.logicals = [logical("10.1.0.1")]
+    rc, facts = fit(pm, capsys)
+    assert Api.refreshes == 1 and Api.cached_tier == 2
+    assert rc == 0 and facts["tier"] == "2" and facts["servers"] == "1"
+
+
+def test_an_unknown_tier_is_not_reported_as_free(pm, capsys):
+    Api.account_error, Api.cached_tier = True, None
+    rc, facts = fit(pm, capsys)
+    assert rc == 2 and facts == {"tunnels": "3"}

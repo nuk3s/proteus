@@ -156,6 +156,25 @@ ip link add "$WG_TMP" type wireguard
 ip link set "$WG_TMP" netns "$NS"
 ip -n "$NS" link set "$WG_TMP" name wg0
 
+# Tunnel MTU, and the TCP MSS clamp that follows from it. WireGuard adds 60
+# bytes to each packet when the endpoint is an IPv4 address and 80 when it is
+# IPv6, so an inner MTU of 1420 fits a 1500-byte path in both cases. A narrower path needs a smaller inner MTU, or every
+# full-size packet is fragmented on the way: a router that sends this host's
+# traffic through its own VPN tunnel with an MTU of 1420, for example, needs
+# PROTEUS_WG_MTU=1360. The clamp in the namespace's firewall below keeps
+# forwarded TCP segments inside that MTU in both directions. The clamp in the
+# main namespace cannot do it: it reads the MTU of the route to the veth,
+# which is 1500, so a client could offer 1460 bytes and the server's replies
+# arrived as fragments. A value outside 1280-1420 falls back to 1420, because
+# a bring-up must not fail over a typo.
+WG_MTU="${PROTEUS_WG_MTU:-1420}"
+if ! [[ "$WG_MTU" =~ ^[0-9]+$ ]] || (( WG_MTU < 1280 || WG_MTU > 1420 )); then
+    echo "WARN: PROTEUS_WG_MTU='$WG_MTU' is not 1280-1420; using 1420" >&2
+    WG_MTU=1420
+fi
+MSS4=$((WG_MTU - 40))
+MSS6=$((WG_MTU - 60))
+
 # Addresses (v4 and v6 from config)
 IFS=','
 for addr in $ADDRS; do
@@ -170,6 +189,7 @@ done
 unset IFS
 
 ip netns exec "$NS" wg setconf wg0 "$TMP_CONF"
+ip -n "$NS" link set wg0 mtu "$WG_MTU"
 ip -n "$NS" link set wg0 up
 # Return path for the client subnet back to main ns.
 ip -n "$NS" route add "$CLIENT_VLAN_CIDR" via "$TRANSIT_MAIN" dev "$VETH_NS"
@@ -231,6 +251,13 @@ table inet filter {
     }
     chain output {
         type filter hook output priority filter; policy accept;
+    }
+    # Clamp the MSS of forwarded TCP handshakes, both directions, to what fits
+    # in wg0 (see WG_MTU above). It only lowers a larger value.
+    chain mss {
+        type filter hook forward priority mangle; policy accept;
+        meta nfproto ipv4 tcp flags & syn == syn tcp option maxseg size > ${MSS4} tcp option maxseg size set ${MSS4}
+        meta nfproto ipv6 tcp flags & syn == syn tcp option maxseg size > ${MSS6} tcp option maxseg size set ${MSS6}
     }
 }
 table ip nat {

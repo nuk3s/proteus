@@ -124,7 +124,8 @@ net rules
 assert_eq "$([[ -e "$NFT_REVERTED_MARK" ]] && echo stale || echo cleared)" cleared "stale fired-marker removed"
 
 echo "confirm: refuses once the revert has fired"
-cf() { ( PATH="$TMP/bin:$PATH"; confirm ) 2>&1; }
+# The gate files have their own test (install_repo_files_test.sh).
+cf() { ( PATH="$TMP/bin:$PATH"; install_egress_gate() { echo gate >> "$TMP/calls"; }; confirm ) 2>&1; }
 # systemctl stub: the revert service is not running (is-active -> 3).
 printf '#!/usr/bin/env bash\necho "systemctl $*" >> "%s/calls"\n[[ "$*" == is-active* ]] && exit 3\nexit 0\n' "$TMP" > "$TMP/bin/systemctl"
 : > "$TMP/calls"; touch "$NFT_REVERTED_MARK"
@@ -140,6 +141,14 @@ out=$(cf); rc=$?
 assert_eq "$rc" 0 "zero"
 assert_eq "$(grep -c 'ruleset kept' <<<"$out" || true)" 1 "cancelled and kept"
 assert_eq "$(sed -n 1p "$TMP/calls")" "systemctl stop ${REVERT_UNIT}.timer" "timer stopped before anything is checked"
+# The box forwards after a reboot, and the login and the fit check can stop the
+# install after this point, so the ruleset has to load at boot from here on.
+assert_eq "$(grep -A2 -x gate "$TMP/calls" | tr '\n' '|')" \
+    "gate|systemctl daemon-reload|systemctl enable nftables.service proteus-nft-failsafe.service|" \
+    "the firewall is armed for the next boot, gate included"
+printf '#!/usr/bin/env bash\n[[ "$*" == is-active* ]] && exit 3\n[[ "$*" == enable* ]] && exit 1\nexit 0\n' > "$TMP/bin/systemctl"
+out=$(cf); rc=$?
+assert_eq "$rc $(grep -c 'Do not reboot' <<<"$out")" "1 1" "when that fails, the install stops and says not to reboot"
 
 echo "confirm: a revert running right now counts as fired"
 printf '#!/usr/bin/env bash\necho "systemctl $*" >> "%s/calls"\nexit 0\n' "$TMP" > "$TMP/bin/systemctl"

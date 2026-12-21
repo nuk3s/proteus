@@ -27,6 +27,14 @@ printf 'INSTANCE=proton-1\nWG_ENDPOINT_IP=192.0.2.10\nUP_TIME=2026-08-01T10:00:0
 printf 'LOGICAL_NAME=US-TX#97\nEXIT_COUNTRY=US\nEXIT_IP=192.0.2.99\n' > "$TMP/state/proton-1.meta"
 printf 'STATUS=ok\nCOMPOSITE_SCORE=81\nSCORE_UPDATED_AT=%s\n' "$(date +%s)" > "$TMP/health/proton-1.state"
 printf 'LIVE_EXIT_IP=198.51.100.7\nEGRESS_AT=1754300005\n' > "$TMP/health/proton-1.egress"
+# A probation with nothing verified yet, a playability verdict, an exit accepted
+# at install, and one device away from home.
+mkdir -p "$TMP/run/drain"; now=$(date +%s)
+printf 'ID=r1\nSLOT=proton-1\nTRIGGER=manual\nPHASE=probation\nDRAIN_AT=%s\nSINCE=%s\nOUTCOME=promoted\nDEADLINE=%s\nRETURN=on\n' \
+  "$((now - 60))" "$((now - 30))" "$((now + 1700))" > "$TMP/run/drain/proton-1.marker"
+printf 'PLAYABLE=no\nAT=%s\nSTARTED_AT=%s\n' "$now" "$now" > "$TMP/health/.playability-state.proton-1"
+printf 'PROVISIONAL=speed\n' >> "$TMP/state/proton-1.meta"
+printf '{"generated_at":%s,"pins":[],"flow_counts":{},"away":{"172.16.1.50":"proton-1"}}' "$now" > "$TMP/run/dispatcher-status.json"
 # rotation history: a good row, a torn row (the write raced a reader), a good row
 {
   echo '{"ts":1,"slot":"proton-1","old_logical":"A","new_logical":"B","trigger":"scheduled","outcome":"promoted","attempts":1}'
@@ -104,6 +112,11 @@ assert_eq "$(post "${AUTH[@]}" -d '[]' "$U/api/checks")"  "400" "checks body [] 
 assert_eq "$(post "${AUTH[@]}" -d '[]' "$U/api/canaries")" "400" "canaries body [] -> 400"
 assert_eq "$(post "${AUTH[@]}" -d '[]' "$U/api/trusted")"  "400" "trusted body [] -> 400"
 
+echo "plain HTTP gets an answer that names HTTPS"
+plain=$(curl -s --max-time 5 "http://127.0.0.1:$PORT/" || true)
+assert_eq "$(grep -c 'uses HTTPS' <<<"$plain")" "1" "http:// on the panel's port says to use https://"
+assert_eq "$(code "$U/api/status")" "401" "and HTTPS still answers afterwards"
+
 echo "status survives a torn history row and merges the .meta sidecar"
 assert_eq "$(code "${AUTH[@]}" "$U/api/status")" "200" "status -> 200 despite a corrupt history line"
 python3 - "$TMP/body" <<'PY'
@@ -115,6 +128,10 @@ assert slot["name"] == "proton-1" and slot["logical"] == "US-TX#97" and slot["ex
 assert slot["status"] == "ok" and slot["health"]["score"] == "81" and slot["health"]["stale"] is False, slot
 assert slot["endpoint_ip"] == "192.0.2.10", slot
 assert slot["live_exit_ip"] == "198.51.100.7" and slot["egress_at"] == 1754300005, slot
+assert slot["drain"]["phase"] == "probation" and "play" in slot["drain"]["missing"], slot["drain"]
+assert slot["playable"] is False and slot["provisional"] == ["speed"], slot
+assert s["away"] == {"172.16.1.50": "proton-1"}, s["away"]
+print("  ✓ the drain state, the playability verdict, and the away list are served")
 print("  ✓ history newest-first with the torn row dropped; slot merges .state + .meta + health")
 # The cf ok tier travels with the status: the standard block and the listed canaries agree.
 tier = s["standard"]["tier"]

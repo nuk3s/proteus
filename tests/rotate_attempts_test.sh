@@ -3,6 +3,7 @@
 # stubbed: transient failures must not consume verdict attempts, the loop must
 # stay bounded, the ledger must see every verdict and promotion, in the mandatory
 # tier a canary failure is never promoted, and a promotion records the gate's verdict.
+# The drain marker (drainlib.sh) must follow every end of a rotation.
 set -euo pipefail
 . "$(dirname "$0")/_assert.sh"
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -10,13 +11,15 @@ TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
 FIX="$TMP/fix"
 mkdir -p "$TMP/bin" "$TMP/state" "$TMP/run" "$TMP/health" "$TMP/auto" "$FIX"
 cp "$ROOT/etc/proteus/bin/checklib.sh" "$ROOT/etc/proteus/bin/ledger.py" \
-   "$ROOT/etc/proteus/bin/history.sh" "$TMP/bin/"
+   "$ROOT/etc/proteus/bin/history.sh" "$ROOT/etc/proteus/bin/drainlib.sh" "$TMP/bin/"
 
 # proton-mint: pops the next endpoint from fix/mint.queue, writes a minimal
 # conf, prints its path, logs its argv.
 cat > "$TMP/bin/proton-mint" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$FIX/mint.log"
+# The drain phase at the moment of the mint: the marker must exist by then.
+awk -F= '$1=="PHASE" {print $2; exit}' "$PROTEUS_DRAIN_DIR/proton-1.marker" >> "$FIX/mint.phase" 2>/dev/null
 echo "${PROTEUS_PROTON_VERSION_CHECK_S:-unset}" >> "$FIX/mint.env"
 slot=""; out=""
 while [ $# -gt 0 ]; do case "$1" in
@@ -28,14 +31,23 @@ printf '# logical=US-XX#%s\n# exit_country=US\n# physical_domain=x.invalid\n[Int
 echo "$f"
 EOF
 # vpnns-up: records the staged endpoint so curl can answer the egress probe with it.
+# fix/up.fail makes the promotion (the live slot, not staging) fail. Both
+# stubs and sleep append to fix/events.log, which pins the order of teardown,
+# settle, and promotion.
+# fix/up.returned holds the second the live slot's vpnns-up.sh returned, the
+# earliest the new exit's epoch may name.
 cat > "$TMP/bin/vpnns-up.sh" <<'EOF'
 #!/usr/bin/env bash
+echo "up $1" >> "$FIX/events.log"
+[ "$1" = proton-1 ] && [ -e "$FIX/up.fail" ] && exit 1
 awk '/^Endpoint/ {split($3,a,":"); print a[1]}' "$2" > "$FIX/current.exit"
+[ "$1" = proton-1 ] && date +%s > "$FIX/up.returned"
 exit 0
 EOF
 cat > "$TMP/bin/vpnns-down.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$FIX/down.log"
+echo "down $1" >> "$FIX/events.log"
 exit 0
 EOF
 # ip: runs the command, and tells it which namespace it was asked for.
@@ -66,11 +78,15 @@ case "$*" in
     fi
     printf 'fl=12a34\nh=1.1.1.1\nip=%s\nts=1788470000\n' "$(cat "$FIX/current.exit")";;
   *checkip*) cat "$FIX/current.exit";;
-  *speed.cloudflare*) printf '5000000 1.0';;
+  # fix/slow.eps lists "<endpoint> <bytes per second>"; everything else does 40 Mbps.
+  *speed.cloudflare*)
+    b=$(awk -v ep="$(cat "$FIX/current.exit" 2>/dev/null)" '$1==ep {print $2}' "$FIX/slow.eps" 2>/dev/null)
+    printf '%s 1.0' "${b:-5000000}";;
   *) exit 0;;
 esac
 EOF
-# reputation-probe: pops fix/probe.queue lines "rc|standing|of|baseline|canaries|checks"
+# reputation-probe: pops fix/probe.queue lines "rc|standing|of|baseline|canaries|checks|counts"
+# (counts replaces the mandatory counts of the SUMMARY line)
 # and prints the real trailer format. A canary value "class:quarantined" prints
 # the fourth token: q=challenge:quarantined -> "CANARY q challenge quarantined".
 # rc=sleep:N hangs for N seconds (via /bin/sleep, since `sleep` on PATH is
@@ -79,21 +95,29 @@ cat > "$TMP/bin/reputation-probe.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$FIX/probe.log"
 line=$(head -n1 "$FIX/probe.queue"); sed -i '1d' "$FIX/probe.queue"
-IFS='|' read -r rc standing of baseline canaries checks <<<"$line"
+IFS='|' read -r rc standing of baseline canaries checks counts <<<"$line"
 case "$rc" in sleep:*) exec /bin/sleep "${rc#sleep:}";; esac
 IFS=',' read -ra cs <<<"$canaries"; for c in "${cs[@]}"; do v=${c#*=}; [ -n "$c" ] && echo "CANARY ${c%%=*} ${v/:/ }"; done
 IFS=',' read -ra ks <<<"$checks";   for k in "${ks[@]}"; do [ -n "$k" ] && echo "CHECK ${k%%=*} ${k#*=}"; done
 echo "STANDING $standing/$of"; echo "BASELINE $baseline"
-echo "SUMMARY mandatory: pass=5 block=$rc error=0 | advisory: block=0"
+echo "SUMMARY mandatory: ${counts:-pass=5 block=$rc error=0} | advisory: block=0"
 if [ "$rc" = 0 ]; then echo "VERDICT PASS"; else echo "VERDICT FAIL (mandatory block signals present)"; fi
 exit "$rc"
 EOF
 # proton-agent: logs "<netns> <argv>". A staged endpoint listed in
 # fix/jailed.eps is hard-jailed, one in fix/agenterr.eps gets no answer, and
 # everything else is connected.
+# For the promoted slot (ns-proton-1) it also records, in fix/agent.snap,
+# whether the exit epoch existed and the marker's phase at that moment: both
+# must be written between vpnns-up.sh and the agent presentation.
 cat > "$TMP/bin/proton-agent" <<'EOF'
 #!/usr/bin/env bash
 echo "${STUB_NS:-?} $*" >> "$FIX/agent.log"
+if [ "${STUB_NS:-}" = ns-proton-1 ]; then
+  e=no; [ -e "$HEALTH_DIR/.exit-epoch.proton-1" ] && e=yes
+  ph=$(awk -F= '$1=="PHASE" {print $2; exit}' "$PROTEUS_DRAIN_DIR/proton-1.marker" 2>/dev/null)
+  echo "epoch=$e phase=${ph:-none}" >> "$FIX/agent.snap"
+fi
 ep=$(cat "$FIX/current.exit" 2>/dev/null)
 if [ "${STUB_NS:-}" != "ns-proton-1" ] && grep -qxF "$ep" "$FIX/jailed.eps" 2>/dev/null; then
   echo "state=hard-jailed code=86151 final desc=Not allowed to log on this server"; exit 1
@@ -106,7 +130,7 @@ echo "state=connected"
 EOF
 printf '#!/usr/bin/env bash\necho "$@" >> "$FIX/systemctl.log"\n' > "$TMP/bin/systemctl"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/bin/logger"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/bin/sleep"
+printf '#!/usr/bin/env bash\necho "sleep $1" >> "$FIX/events.log"\nexit 0\n' > "$TMP/bin/sleep"
 chmod +x "$TMP/bin"/*
 export FIX
 
@@ -115,7 +139,8 @@ reset() {
   mkdir -p "$TMP/state" "$TMP/run" "$TMP/health" "$TMP/auto" "$FIX"
   : > "$FIX/mint.log"; : > "$FIX/systemctl.log"; : > "$FIX/mint.queue"; : > "$FIX/probe.queue"
   : > "$FIX/probe.log"; : > "$FIX/down.log"; : > "$FIX/agent.log"; : > "$FIX/trace.log"
-  rm -f "$TMP/ledger.jsonl" "$TMP/history.jsonl"
+  : > "$FIX/events.log"; : > "$FIX/mint.phase"; : > "$FIX/agent.snap"
+  rm -rf "$TMP/ledger.jsonl" "$TMP/history.jsonl" "$TMP/drain"
   printf 'INSTANCE=proton-2\nFWMARK=0x2\nWG_ENDPOINT_IP=10.0.0.2\n' > "$TMP/state/proton-2.state"
   printf 'INSTANCE=proton-1\nFWMARK=0x1\nWG_ENDPOINT_IP=10.0.0.1\nWG_CONF=/x\n' > "$TMP/state/proton-1.state"
 }
@@ -123,16 +148,26 @@ reset() {
 # than tracking the shipped defaults; a later "$@" entry overrides these, so a
 # scenario that names MAX_ATTEMPTS still gets what it asked for. The defaults
 # themselves are asserted separately at the end of this file.
+# ROT_TRIGGER picks the trigger file's content (default manual), and ROT_SLOT
+# the argument. The drain settle is off unless a scenario asks for it.
 run_rotation() { # run_rotation [VAR=val ...]
-  echo manual > "$TMP/run/proton-1"
+  echo "${ROT_TRIGGER:-manual}" > "$TMP/run/proton-1"
   RC=0
-  env PATH="$TMP/bin:$PATH" PROTEUS_BIN="$TMP/bin" PROTEUS_STATE_DIR="$TMP/state" \
+  env -u INVOCATION_ID PATH="$TMP/bin:$PATH" PROTEUS_BIN="$TMP/bin" PROTEUS_STATE_DIR="$TMP/state" \
       PROTEUS_RUN_DIR="$TMP/run" HEALTH_DIR="$TMP/health" AUTO_DIR="$TMP/auto" \
-      PROTEUS_LOCAL_ENV="$TMP/none.env" PROTEUS_LEDGER_FILE="$TMP/ledger.jsonl" \
+      PROTEUS_LOCAL_ENV="$TMP/none.env" PROTEUS_ENV_FILE="$TMP/none.env" \
+      PROTEUS_LEDGER_FILE="$TMP/ledger.jsonl" \
       PROTEUS_HISTORY_FILE="$TMP/history.jsonl" PROTEUS_STREAMING_MIN_MBPS=1 RETRY_SLEEP=0 \
+      PROTEUS_DRAIN_DIR="$TMP/drain" PROTEUS_DRAIN_SETTLE_S=0 \
       MAX_ATTEMPTS=5 MAX_TOTAL_ATTEMPTS=10 \
-      "$@" bash "$ROOT/etc/proteus/bin/rotate-slot.sh" proton-1 > "$TMP/out.log" 2>&1 || RC=$?
+      "$@" bash "$ROOT/etc/proteus/bin/rotate-slot.sh" "${ROT_SLOT:-proton-1}" > "$TMP/out.log" 2>&1 || RC=$?
 }
+MARKER="$TMP/drain/proton-1.marker"
+mfield() { awk -v k="$1" 'index($0, k "=") == 1 {print substr($0, length(k) + 2); exit}' "$MARKER" 2>/dev/null; }
+has_marker() { [[ -e "$MARKER" ]] && echo y || echo n; }
+epoch_of() { awk -F= '$1=="EPOCH" {print $2; exit}' "$TMP/health/.exit-epoch.proton-1" 2>/dev/null; }
+# event_line <regex>: line number of the first matching fix/events.log entry, or 0.
+event_line() { local n; n=$(grep -nE -- "$1" "$FIX/events.log" | head -n1 | cut -d: -f1); echo "${n:-0}"; }
 lines() { wc -l < "$1" | tr -d ' '; }
 out_has() { grep -qF -- "$1" "$TMP/out.log" && echo y || echo n; }
 hist_last() { tail -n1 "$TMP/history.jsonl" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d['$1'])"; }
@@ -367,8 +402,10 @@ printf 'sleep:3|0|0||\n' > "$FIX/probe.queue"
 echo manual > "$TMP/run/proton-1"
 env PATH="$TMP/bin:$PATH" PROTEUS_BIN="$TMP/bin" PROTEUS_STATE_DIR="$TMP/state" \
     PROTEUS_RUN_DIR="$TMP/run" HEALTH_DIR="$TMP/health" AUTO_DIR="$TMP/auto" \
-    PROTEUS_LOCAL_ENV="$TMP/none.env" PROTEUS_LEDGER_FILE="$TMP/ledger.jsonl" \
+    PROTEUS_LOCAL_ENV="$TMP/none.env" PROTEUS_ENV_FILE="$TMP/none.env" \
+    PROTEUS_LEDGER_FILE="$TMP/ledger.jsonl" \
     PROTEUS_HISTORY_FILE="$TMP/history.jsonl" PROTEUS_STREAMING_MIN_MBPS=1 RETRY_SLEEP=0 \
+    PROTEUS_DRAIN_DIR="$TMP/drain" PROTEUS_DRAIN_SETTLE_S=0 \
     bash "$ROOT/etc/proteus/bin/rotate-slot.sh" proton-1 > "$TMP/out.log" 2>&1 &
 rot_pid=$!
 # Wait until staging is up and the probe is running, so the signal lands with a
@@ -379,6 +416,8 @@ trc=0; wait "$rot_pid" || trc=$?
 assert_eq "$trc" 143 "TERM exits 143"
 assert_eq "$(out_has 'terminated by signal')" y "signal logged"
 assert_eq "$(grep -c 'proton-1-s' "$FIX/down.log")" 1 "staging torn down by the trap"
+assert_eq "$(mfield PHASE)" probation "the trap moves the drain marker to probation"
+assert_eq "$(mfield OUTCOME)" killed "a TERM is recorded as killed"
 
 echo "the shipped attempt budget"
 # Transients stopped consuming verdict attempts, so the budget buys eight real
@@ -551,5 +590,281 @@ echo "step-down is gone"
 # CF_TIER and --cf-tier are legitimate again; the pattern must not match them.
 assert_eq "$(grep -ciE 'CF_FALLBACK|step-?down|target-entry' "$ROOT/etc/proteus/bin/rotate-slot.sh" || true)" 0 \
     "rotate-slot.sh has no step-down, fallback or target entry left"
+
+echo "drain: a paused rotation or bad arguments leave no marker"
+reset
+touch "$TMP/state/rotation-paused"
+ROT_TRIGGER=scheduled run_rotation
+assert_eq "$RC" 0 "paused run exits 0"
+assert_eq "$(out_has 'rotation paused; skipping')" y "it was the pause that stopped it"
+assert_eq "$(has_marker)" n "no marker for a paused run"
+rm -f "$TMP/state/rotation-paused"
+ROT_SLOT=bogus run_rotation
+assert_eq "$RC" 1 "bad slot exits 1"
+assert_eq "$(find "$TMP/drain" -type f 2>/dev/null | wc -l | tr -d ' ')" 0 "no marker for bad arguments"
+
+echo "drain: the marker says draining before the first mint, and a promotion ends in probation"
+reset
+printf '10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"
+run_rotation INVOCATION_ID=abc123
+assert_eq "$RC" 0 "promoted"
+assert_eq "$(head -n1 "$FIX/mint.phase")" draining "the first mint ran with the slot draining"
+assert_eq "$(mfield ID)" abc123 "the marker's ID is the unit's INVOCATION_ID"
+assert_eq "$(mfield TRIGGER)" manual "the trigger is recorded"
+assert_eq "$(mfield PHASE)" probation "probation after the promotion"
+assert_eq "$(mfield OUTCOME)" promoted "OUTCOME=promoted"
+ep=$(epoch_of)
+[[ "$ep" =~ ^[0-9]+$ ]] && r=ok || r=bad
+assert_eq "$r" ok ".exit-epoch holds an epoch"
+assert_eq "$(mfield SINCE)" "$ep" "SINCE equals the exit epoch"
+cf_at=$(sed -n 's/^AT=//p' "$TMP/health/.cf-state.proton-1")
+(( ${cf_at:-0} >= ${ep:-999999999999} )) && r=ok || r=bad
+assert_eq "$r" ok "the gate's cf verdict is stamped at or after SINCE"
+up_at=$(cat "$FIX/up.returned" 2>/dev/null)
+(( ${ep:-0} >= ${up_at:-999999999999} )) && r=ok || r=bad
+assert_eq "$r" ok "the exit epoch is not older than vpnns-up.sh's return ($ep >= $up_at)"
+assert_eq "$(head -n1 "$FIX/agent.snap" 2>/dev/null)" "epoch=yes phase=probation" \
+  "the exit epoch and the probation are written before the agent presentation"
+assert_eq "$(out_has 'drain: proton-1 draining')" y "the drain start is logged"
+
+echo "drain: without INVOCATION_ID the ID is <epoch>-<pid>"
+reset
+printf '10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"
+run_rotation
+[[ "$(mfield ID)" =~ ^[0-9]+-[0-9]+$ ]] && r=ok || r=bad
+assert_eq "$r" ok "fallback ID shape"
+
+echo "drain: an all-fail rotation ends in probation with OUTCOME=all-fail"
+reset
+run_rotation MAX_TOTAL_ATTEMPTS=1
+assert_eq "$RC" 2 "all-fail"
+assert_eq "$(mfield PHASE)" probation "probation"
+assert_eq "$(mfield OUTCOME)" all-fail "OUTCOME=all-fail"
+[[ -e "$TMP/health/.exit-epoch.proton-1" ]] && r=present || r=absent
+assert_eq "$r" absent "no exit epoch: the exit did not change"
+
+echo "drain: a failed promotion (exit 5) leaves killed"
+reset
+printf '10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"
+touch "$FIX/up.fail"
+run_rotation
+assert_eq "$RC" 5 "promote failed"
+assert_eq "$(mfield PHASE)" probation "probation"
+assert_eq "$(mfield OUTCOME)" killed "OUTCOME=killed"
+
+echo "drain: PROTEUS_DRAIN=off writes no marker but still writes the exit epoch"
+reset
+printf '10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"
+run_rotation PROTEUS_DRAIN=off
+assert_eq "$RC" 0 "promoted"
+assert_eq "$(has_marker)" n "no marker"
+[[ "$(epoch_of)" =~ ^[0-9]+$ ]] && r=ok || r=bad
+assert_eq "$r" ok ".exit-epoch written"
+
+# A root user ignores directory modes, so this case cannot run as root.
+if (( $(id -u) != 0 )); then
+  echo "drain: a marker that cannot be written does not stop the rotation"
+  reset
+  printf '10.0.0.4\n' > "$FIX/mint.queue"
+  printf '0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"
+  mkdir -p "$TMP/drain"; chmod 555 "$TMP/drain"
+  run_rotation
+  chmod 755 "$TMP/drain"
+  assert_eq "$RC" 0 "promoted anyway"
+  assert_eq "$(out_has 'WARN: could not start the drain for proton-1')" y "the failure is logged"
+  assert_eq "$(has_marker)" n "no marker"
+fi
+
+echo "drain: the settle runs after staging teardown and before the promotion"
+reset
+printf '10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"
+run_rotation PROTEUS_DRAIN_SETTLE_S=900
+assert_eq "$RC" 0 "promoted"
+# The EXIT trap tears staging down once more after the promotion, so the
+# teardown that matters is the event right before the settle.
+settle_ln=$(event_line '^sleep [0-9]{3}$')
+assert_eq "$(sed -n "$((settle_ln > 1 ? settle_ln - 1 : 1))p" "$FIX/events.log")" "down proton-1-s" \
+  "the settle follows the staging teardown"
+assert_eq "$(sed -n "$((settle_ln + 1))p" "$FIX/events.log")" "up proton-1" \
+  "the promotion follows the settle"
+assert_eq "$(out_has 'drain: waiting')" y "the wait is logged"
+
+echo "drain: a gateway with one slot does not settle, because its clients have nowhere to go"
+reset
+mkdir -p "$TMP/aside"; for f in "$TMP"/state/proton-*.state; do [[ "$f" == */proton-1.state ]] || mv "$f" "$TMP/aside/"; done
+printf '10.0.0.4\n' > "$FIX/mint.queue"; printf '0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"
+run_rotation PROTEUS_DRAIN_SETTLE_S=900
+mv "$TMP"/aside/* "$TMP/state/"
+assert_eq "$RC $(event_line '^sleep [0-9]{3}$')" "0 0" "promoted at once"
+
+echo "drain: the settle is skipped for TRIGGER=health, a degraded slot, and no marker"
+reset
+printf '10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"
+ROT_TRIGGER=health run_rotation PROTEUS_DRAIN_SETTLE_S=900
+assert_eq "$RC" 0 "promoted"
+assert_eq "$(event_line '^sleep [0-9]{3}$')" 0 "no settle for a health rotation"
+assert_eq "$(mfield TRIGGER)" health "the marker still records the trigger"
+reset
+printf '10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"
+printf 'STATUS=degraded\n' > "$TMP/health/proton-1.state"
+run_rotation PROTEUS_DRAIN_SETTLE_S=900
+assert_eq "$RC" 0 "promoted"
+assert_eq "$(event_line '^sleep [0-9]{3}$')" 0 "no settle when the old exit is degraded"
+reset
+printf '10.0.0.4\n' > "$FIX/mint.queue"
+printf '0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"
+run_rotation PROTEUS_DRAIN=off PROTEUS_DRAIN_SETTLE_S=900
+assert_eq "$RC" 0 "promoted"
+assert_eq "$(event_line '^sleep [0-9]{3}$')" 0 "no settle without a marker"
+
+echo "the installer's country and minimum speed reach the rotation"
+# proteus.env holds what the installer was given. Without it every install would
+# mint US exits and demand 25 Mbps whatever proteus.conf says.
+reset
+printf 'PROTEUS_PROTON_COUNTRY=CH\nPROTEUS_STREAMING_MIN_MBPS=500\n' > "$TMP/installer.env"
+printf '10.0.0.4\n' > "$FIX/mint.queue"; printf '0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"
+run_rotation PROTEUS_STREAMING_MIN_MBPS= PROTEUS_ENV_FILE="$TMP/installer.env" MAX_ATTEMPTS=1
+assert_eq "$(sed -n 1p "$FIX/mint.log" | grep -c -- '--country CH')" 1 "the country is passed to mint"
+assert_eq "$(out_has 'throughput 40.0 Mbps < 500')" y "the minimum speed applies"
+reset
+printf 'PROTEUS_PROTON_COUNTRY=CH   # Switzerland\nPROTEUS_STREAMING_MIN_MBPS=500   # a comment\n' > "$TMP/commented.env"
+printf '10.0.0.4\n' > "$FIX/mint.queue"; printf '0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"
+run_rotation PROTEUS_STREAMING_MIN_MBPS= PROTEUS_ENV_FILE="$TMP/commented.env" MAX_ATTEMPTS=1
+assert_eq "$(sed -n 1p "$FIX/mint.log" | grep -c -- '--country CH')" 1 "a comment after the country does not hide it"
+assert_eq "$(out_has 'throughput 40.0 Mbps < 500')" y "nor does one after the speed let a slow exit pass"
+reset
+printf '10.0.0.4\n' > "$FIX/mint.queue"; printf '0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"
+run_rotation PROTEUS_STREAMING_MIN_MBPS=fast MAX_ATTEMPTS=1
+assert_eq "$(out_has 'throughput 40.0 Mbps >= 25')" y "a speed that is no number falls back to 25"
+reset
+printf 'PROTEUS_PROTON_COUNTRY=NL\nPROTEUS_STREAMING_MIN_MBPS=2\n' > "$TMP/local.env"
+printf '10.0.0.4\n' > "$FIX/mint.queue"; printf '0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"
+run_rotation PROTEUS_ENV_FILE="$TMP/installer.env" PROTEUS_LOCAL_ENV="$TMP/local.env"
+assert_eq "$(sed -n 1p "$FIX/mint.log" | grep -c -- '--country NL')" 1 "the operator's overlay wins"
+assert_eq "$(out_has 'throughput 40.0 Mbps >= 2')" y "for the speed too"
+reset
+printf '10.0.0.4\n' > "$FIX/mint.queue"; printf '0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"
+run_rotation
+assert_eq "$(grep -c -- '--country' "$FIX/mint.log" || true)" 0 "with no setting, proton-mint keeps its own default"
+
+# --- the initial mint's fallback ----------------------------------------------
+# PROTEUS_INITIAL_MINT=1 comes from the installer only. A slot that has never had
+# an exit then takes the best candidate that had a working tunnel, marked
+# PROVISIONAL, instead of staying empty.
+fresh_slot() { reset; rm -f "$TMP/state/proton-1.state"; }
+meta() { sed -n "s/^$1=//p" "$TMP/state/proton-1.meta" 2>/dev/null; }
+confs() { find "$TMP/auto" -maxdepth 1 -type f -name '*.conf' | wc -l | tr -d ' '; }
+
+echo "initial mint: a slow exit beats an exit that fails its checks"
+fresh_slot
+printf '10.0.0.5\n10.0.0.4\n10.0.0.3\n10.0.0.6\n' > "$FIX/mint.queue"
+printf '%s\n' '1|3|4|PASS|a=challenge|youtube=clean' '0|4|4|PASS|a=clean|youtube=clean' \
+  '0|4|4|PASS|a=clean|youtube=clean' '1|3|4|PASS|a=challenge|youtube=clean' > "$FIX/probe.queue"
+printf '10.0.0.3 1500000\n10.0.0.4 1250000\n' > "$FIX/slow.eps"
+run_rotation PROTEUS_INITIAL_MINT=1 PROTEUS_STREAMING_MIN_MBPS=25 MAX_ATTEMPTS=4
+assert_eq "$RC" 0 "promoted"
+assert_eq "$(meta EXIT_IP)" 10.0.0.3 "the faster of the two slow exits wins"
+assert_eq "$(meta PROVISIONAL)" speed "the reason is the speed"
+assert_eq "$(meta LOGICAL_NAME)" 'US-XX#3' "the sidecar describes the promoted exit"
+assert_eq "$(confs)" 1 "the losers' confs are deleted"
+assert_eq "$(grep -c 'Endpoint = 10.0.0.3:' "$(readlink "$TMP/auto/proton-1.conf")")" 1 "the stable link names the winner"
+assert_eq "$(cat "$TMP/health/.tp-seed.proton-1")" 12.0 "the health seed is the winner's own speed"
+assert_eq "$(grep -cx 'CF_CLEAN=yes' "$TMP/health/.cf-state.proton-1")" 1 "its canaries were clean, and the verdict says so"
+assert_eq "$(hist_last outcome) $(hist_last trigger)" "promoted install" "history says promoted, by the install"
+assert_eq "$(grep -c '"verdict":"pass"' "$TMP/ledger.jsonl" || true)" 0 "the ledger holds no pass"
+assert_eq "$(ledger_field promote exit_ip)" 10.0.0.3 "the promotion itself is recorded"
+assert_eq "$(ledger_field promote verdict)" fail "but not as a pass"
+assert_eq "$(has_marker)" n "a slot with no clients does not drain"
+assert_eq "$(out_has 'PROVISIONAL')" y "the log names the exit provisional"
+
+echo "initial mint: the fewest failed checks win, and the verdict is truthful"
+fresh_slot
+printf '10.0.0.5\n10.0.0.6\n10.0.0.7\n' > "$FIX/mint.queue"
+printf '%s\n' '1|2|4|PASS|a=challenge,b=block-1020|youtube=clean,github=clean|pass=5 block=2 error=0' \
+  '1|3|4|PASS|a=clean,b=challenge|youtube=clean,github=clean|pass=6 block=1 error=0' \
+  '1|4|4|FAIL|a=clean,b=clean|youtube=error,github=block|pass=5 block=1 error=1' > "$FIX/probe.queue"
+run_rotation PROTEUS_INITIAL_MINT=1 MAX_ATTEMPTS=3
+assert_eq "$RC" 0 "promoted"
+assert_eq "$(meta EXIT_IP)" 10.0.0.6 "one failed check beats two"
+assert_eq "$(meta PROVISIONAL)" canary "the reason is the canary"
+assert_eq "$(grep -cx 'CF_CLEAN=no' "$TMP/health/.cf-state.proton-1")" 1 "the verdict says flagged"
+assert_eq "$(grep -cx 'FAILING=b' "$TMP/health/.cf-state.proton-1")" 1 "and names this exit's canary, not the last candidate's"
+assert_eq "$(out_has 'cf ok is not required')" n "the log does not claim that cf ok is off"
+assert_eq "$(cat "$TMP/health/.tp-seed.proton-1")" "" "an unmeasured exit has an empty seed"
+
+echo "initial mint: every reason is named once"
+fresh_slot
+printf '10.0.0.5\n' > "$FIX/mint.queue"
+printf '%s\n' '1|2|4|FAIL|a=challenge,b=block-1020|youtube=block,custom:x.invalid=block-1005,reddit=block|pass=4 block=4 error=0' > "$FIX/probe.queue"
+run_rotation PROTEUS_INITIAL_MINT=1 MAX_ATTEMPTS=1
+assert_eq "$(meta PROVISIONAL)" canary,youtube,check "canary, youtube, and check"
+assert_eq "$(grep -cx 'FAILING=a,b,x.invalid' "$TMP/health/.cf-state.proton-1")" 1 "a check's Cloudflare block flags the exit as a live check would"
+fresh_slot
+printf '10.0.0.5\n' > "$FIX/mint.queue"
+printf '%s\n' '1|4|4|FAIL|a=clean|youtube=clean,reddit=block|pass=3 block=0 error=0' > "$FIX/probe.queue"
+run_rotation PROTEUS_INITIAL_MINT=1 MAX_ATTEMPTS=1
+assert_eq "$(meta PROVISIONAL)" check "a failure that no single check explains is still named"
+fresh_slot
+printf '10.0.0.5\n' > "$FIX/mint.queue"
+printf '%s\n' '1|3|4|FAIL|a=challenge|youtube=block|pass=4 block=1 error=0' > "$FIX/probe.queue"
+run_rotation PROTEUS_INITIAL_MINT=1 PROTEUS_CF_TIER=advisory MAX_ATTEMPTS=1
+assert_eq "$(meta PROVISIONAL)" youtube "in the advisory tier a canary is no reason"
+
+echo "initial mint: a candidate without a working tunnel is never eligible"
+fresh_slot
+echo 10.0.0.9 > "$FIX/dead.eps"; echo 10.0.0.8 > "$FIX/noegress.eps"
+printf '10.0.0.9\n10.0.0.8\n10.0.0.7\n10.0.0.6\n' > "$FIX/mint.queue"
+printf '%s\n' '2|0|0||' '1|0|0|FAIL||youtube=transport|pass=0 block=0 error=5' > "$FIX/probe.queue"
+run_rotation PROTEUS_INITIAL_MINT=1 MAX_TOTAL_ATTEMPTS=4
+assert_eq "$RC" 2 "all-fail"
+assert_eq "$(confs)" 0 "no conf is left behind"
+[[ -e "$TMP/state/proton-1.meta" ]] && r=present || r=absent
+assert_eq "$r" absent "nothing was promoted"
+assert_eq "$(hist_last outcome)" all-fail "history all-fail"
+
+echo "initial mint: a candidate that passes is an ordinary promotion"
+fresh_slot
+printf '10.0.0.5\n10.0.0.4\n' > "$FIX/mint.queue"
+printf '%s\n' '1|3|4|PASS|a=challenge|youtube=clean' '0|4|4|PASS|a=clean|youtube=clean' > "$FIX/probe.queue"
+run_rotation PROTEUS_INITIAL_MINT=1
+assert_eq "$RC" 0 "promoted"
+assert_eq "$(meta EXIT_IP)" 10.0.0.4 "the passing candidate wins"
+assert_eq "$(grep -c '^PROVISIONAL' "$TMP/state/proton-1.meta" || true)" 0 "no PROVISIONAL line"
+assert_eq "$(ledger_field promote verdict)" pass "recorded as a pass"
+assert_eq "$(confs)" 1 "the held candidate's conf is deleted"
+
+echo "a later strict promotion clears PROVISIONAL, and a strict failure keeps it"
+reset
+echo 'PROVISIONAL=speed' > "$TMP/state/proton-1.meta"
+printf '10.0.0.5\n' > "$FIX/mint.queue"; echo '1|3|4|PASS|a=challenge|youtube=clean' > "$FIX/probe.queue"
+run_rotation MAX_ATTEMPTS=1
+assert_eq "$RC" 2 "a rotation stays strict"
+assert_eq "$(meta PROVISIONAL)" speed "the exit stays, and so does its mark"
+printf '10.0.0.4\n' > "$FIX/mint.queue"; echo '0|4|4|PASS|a=clean|youtube=clean' > "$FIX/probe.queue"
+run_rotation
+assert_eq "$(grep -c '^PROVISIONAL' "$TMP/state/proton-1.meta" || true)" 0 "the strict promotion rewrote the sidecar"
+
+echo "the fallback needs a slot without an exit, and the installer's own request"
+for live in state conf; do
+  fresh_slot
+  if [[ $live == state ]]; then printf 'WG_ENDPOINT_IP=10.0.0.1\n' > "$TMP/state/proton-1.state"
+  else echo x > "$TMP/auto/proton-1.conf"; fi
+  printf '10.0.0.5\n' > "$FIX/mint.queue"; echo '1|3|4|PASS|a=challenge|youtube=clean' > "$FIX/probe.queue"
+  run_rotation PROTEUS_INITIAL_MINT=1 MAX_ATTEMPTS=1
+  assert_eq "$RC" 2 "a slot with a $live file stays strict"
+  assert_eq "$(has_marker)" y "and drains as usual"
+done
+fresh_slot
+echo 'PROTEUS_INITIAL_MINT=1' > "$TMP/local.env"
+printf '10.0.0.5\n' > "$FIX/mint.queue"; echo '1|3|4|PASS|a=challenge|youtube=clean' > "$FIX/probe.queue"
+run_rotation PROTEUS_LOCAL_ENV="$TMP/local.env" MAX_ATTEMPTS=1
+assert_eq "$RC" 2 "a line in the overlay does not turn it on for scheduled rotations"
 
 summary

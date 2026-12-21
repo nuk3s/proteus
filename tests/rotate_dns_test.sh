@@ -13,9 +13,11 @@ export FIX="$TMP/fix"
 
 mkdir -p "$TMP/bin"
 cp "$ROOT/etc/proteus/bin/history.sh" "$TMP/bin/"
-# proton-mint: writes a newer conf for the endpoint in fix/mint.ep.
+# proton-mint: records its arguments, and writes a newer conf for the endpoint
+# in fix/mint.ep.
 cat > "$TMP/bin/proton-mint" <<'EOF'
 #!/usr/bin/env bash
+echo "$*" > "$FIX/mint.args"
 slot=""; out=""
 while [ $# -gt 0 ]; do case "$1" in --slot) slot=$2; shift 2;; --out-dir) out=$2; shift 2;; *) shift;; esac; done
 ep=$(cat "$FIX/mint.ep")
@@ -71,7 +73,7 @@ run_dns() {
   RC=0
   env PATH="$TMP/bin:$PATH" PROTEUS_BIN="$TMP/bin" PROTEUS_STATE_DIR="$TMP/state" AUTO_DIR="$TMP/auto" \
       PROTEUS_ENV_FILE="$TMP/none.env" PROTEUS_LOCAL_ENV="$TMP/none.env" \
-      PROTEUS_HISTORY_FILE="$TMP/history.jsonl" FORCE=1 \
+      PROTEUS_HISTORY_FILE="$TMP/history.jsonl" FORCE=1 "$@" \
       bash "$ROOT/etc/proteus/bin/rotate-dns.sh" > "$TMP/out.log" 2>&1 || RC=$?
 }
 out_has() { grep -qF -- "$1" "$TMP/out.log" && echo y || echo n; }
@@ -87,6 +89,9 @@ assert_eq "$(cat "$FIX/agent.log")" "--slot dns-6 --timeout 5 --domain node-2.ex
 [[ -s "$TMP/state/dns-6-rotate.last" ]] && r=yes || r=no; assert_eq "$r" yes "cooldown stamp written"
 assert_eq "$(grep -c 'LOGICAL_NAME=US-XX#2' "$TMP/state/dns-6.meta")" 1 "meta names the new server"
 assert_eq "$(hist_last outcome)" promoted "history: promoted"
+# The mint draws from a few servers in the nearest city, so without this it
+# could hand back the server being rotated away from.
+assert_eq "$(grep -c -- '--exclude-endpoints 10.0.0.1$' "$FIX/mint.args")" 1 "the current endpoint is excluded from the draw"
 
 echo "a jail answer rolls back to the previous conf"
 reset; old_tunnel; echo jailed > "$FIX/agent.mode"
@@ -101,6 +106,7 @@ assert_eq "$(readlink "$TMP/auto/dns-6.conf")" "$OLD" "the symlink names the old
 assert_eq "$(grep -c 'LOGICAL_NAME=US-XX#1' "$TMP/state/dns-6.meta")" 1 "meta still names the old server"
 assert_eq "$(hist_last outcome)" all-fail "history: all-fail"
 assert_eq "$(grep -c 'restart unbound' "$FIX/systemctl.log")" 1 "unbound is restarted for the rebuilt veth"
+assert_eq "$(grep -c '^start proteus-proton-api-whitelist.service$' "$FIX/systemctl.log")" 1 "the Proton API set is refilled before the mint"
 assert_eq "$(sed -n 2p "$FIX/agent.log")" "--slot dns-6 --timeout 5" "the old server's new session is shown the certificate"
 
 echo "after a boot the state file names the symlink, and the rollback still finds the real conf"
@@ -125,6 +131,7 @@ assert_eq "$RC" 1 "exit 1"
 assert_eq "$(wc -l < "$FIX/up.log" | tr -d ' ')" 1 "no rollback bring-up"
 [[ -e "$TMP/state/dns-6-rotate.last" ]] && r=present || r=absent; assert_eq "$r" absent "no cooldown stamp"
 assert_eq "$(out_has 'no conf to roll back to')" y "said so"
+assert_eq "$(grep -c -- '--exclude-endpoints' "$FIX/mint.args")" 0 "no current endpoint, nothing excluded"
 
 echo "an agent that gives no answer keeps the swap"
 reset; old_tunnel; echo error > "$FIX/agent.mode"
@@ -133,6 +140,15 @@ assert_eq "$RC" 0 "exit 0"
 assert_eq "$(out_has 'WARN: agent gave no answer (error: timeout, rc=2)')" y "logged as a warning"
 assert_eq "$(readlink "$TMP/auto/dns-6.conf")" "$NEW" "the new conf stays"
 [[ -s "$TMP/state/dns-6-rotate.last" ]] && r=yes || r=no; assert_eq "$r" yes "cooldown stamp written"
+
+echo "the DNS tunnel uses the configured country"
+reset; old_tunnel; echo connected > "$FIX/agent.mode"
+printf 'PROTEUS_DNS_INSTANCE=dns-6\nPROTEUS_PROTON_COUNTRY=CH\n' > "$TMP/installer.env"
+run_dns PROTEUS_ENV_FILE="$TMP/installer.env"
+assert_eq "$RC" 0 "exit 0"
+assert_eq "$(grep -c -- '--country CH' "$FIX/mint.args")" 1 "the country is passed to mint"
+run_dns PROTEUS_PROTON_COUNTRY=
+assert_eq "$(grep -c -- '--country' "$FIX/mint.args")" 0 "without one, proton-mint keeps its own default"
 
 echo "the mint's check intervals from the overlay are exported"
 assert_eq "$(grep -c 'export PROTEUS_CERT_CHECK_S' "$ROOT/etc/proteus/bin/rotate-dns.sh")" 1 "certificate check interval"

@@ -38,14 +38,22 @@ Usage:
               [--out-dir /etc/proteus/wg/proton/auto]
   proton-mint --slot proton-1 --force-new-key   # regenerate + re-register
   proton-mint --list                            # list persistent devices
+  proton-mint --fit [--country CH] [--slots 5]  # what the account and the country offer
   proton-mint --sync-certs                      # save every slot's certificate, renew stale ones
   proton-mint --renew-cert --slot proton-1      # renew one slot's certificate (same key)
   proton-mint --refresh-app-version             # update the app version from versions.yml
 
+--fit mints and registers nothing. It prints KEY=value lines: tier (0 is a free
+account) and max_connections, both left out when unknown, tunnels (the slots
+plus the DNS tunnel), country, servers (usable entry IPs), servers_streaming
+(those with Proton's streaming flag), cities, and, when servers is 0, countries
+(the ones that have a usable server).
+
 Exit codes:
   0 success (config path on stdout)
   1 not authenticated (run proton-bootstrap)
-  2 no suitable server; with --renew-cert: no --slot with a registered key
+  2 no suitable server; with --renew-cert: no --slot with a registered key;
+    with --fit: the tier or the server list could not be read
   3 register/cert failed; with --sync-certs: a slot has no usable certificate
     or a needed renewal failed; with --renew-cert: the slot was not renewed
   4 mint lock timeout
@@ -61,7 +69,6 @@ import datetime
 import fcntl
 import json
 import os
-import random
 import sys
 import time
 from pathlib import Path
@@ -141,32 +148,6 @@ def client_metadata(version: str) -> ClientTypeMetadata:
 WG_CLIENT_ADDRESS = "10.2.0.2/32"
 WG_DNS = "10.2.0.1"
 WG_PORT = 51820
-
-
-def pick_server(server_list, country: str, require_streaming: bool, user_tier: int):
-    candidates = []
-    for logical in server_list.logicals:
-        if not logical.enabled:
-            continue
-        if logical.exit_country.upper() != country.upper():
-            continue
-        if logical.tier > user_tier:
-            continue
-        if require_streaming and ServerFeatureEnum.STREAMING not in logical.features:
-            continue
-        if logical.load is not None and logical.load > 85:
-            continue
-        physicals = [p for p in logical.physical_servers if p.enabled and p.x25519_pk and p.entry_ip]
-        if not physicals:
-            continue
-        candidates.append((logical, physicals))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda c: (c[0].load if c[0].load is not None else 100,
-                                    c[0].score if c[0].score is not None else 999))
-    top = candidates[: max(5, len(candidates) // 10)]
-    logical, physicals = random.choice(top)
-    return logical, random.choice(physicals)
 
 
 def render_wg_conf(*, private_key: str, server_pk: str, endpoint_ip: str) -> str:
@@ -353,6 +334,44 @@ async def register_persistent(session, kh: KeyHandler, device_name: str,
     return await rest_api_request(session, "/vpn/v1/certificate", jsondata=body)
 
 
+async def do_fit(api, session, args: argparse.Namespace) -> int:
+    """Print what the account and args.country offer a gateway with args.slots
+    slots (see the module docstring). It registers nothing."""
+    tier, limit = api.user_tier, None
+    try:
+        vpn = (await rest_api_request(session, "/vpn/v2"))["VPN"]
+        live, limit = vpn.get("MaxTier"), vpn.get("MaxConnect")
+        if isinstance(live, int) and live != tier:
+            # The login saved the plan it saw, and a mint filters servers by that
+            # copy. Refresh it, or a plan bought since then would have no effect.
+            tier = live
+            await session.fetch_session_data()
+    except Exception as e:
+        if app_version.is_retired(e):
+            raise app_version.Retired(str(e)) from e
+        print(f"fit: reading the account from Proton failed: {e}", file=sys.stderr)
+    # The tier goes out before the server list is fetched, because a free
+    # account settles the question even when that fetch fails.
+    if tier is not None:
+        print(f"tier={tier}")
+    if isinstance(limit, int):
+        print(f"max_connections={limit}")
+    print(f"tunnels={args.slots + 1}", flush=True)
+    if tier is None:
+        print("fit: the account's tier is unknown", file=sys.stderr)
+        return 2
+    try:
+        sl = await session.fetch_server_list()
+    except Exception as e:
+        if app_version.is_retired(e):
+            raise app_version.Retired(str(e)) from e
+        print(f"server list fetch failed: {e}", file=sys.stderr)
+        return 2
+    for key, value in mint_logic.fit_facts(sl.logicals, args.country, tier, ServerFeatureEnum.STREAMING):
+        print(f"{key}={value}")
+    return 0
+
+
 async def run(args: argparse.Namespace, version: str) -> int:
     api = ProtonVPNAPI(client_type_metadata=client_metadata(version))
     if not api.is_user_logged_in():
@@ -362,6 +381,9 @@ async def run(args: argparse.Namespace, version: str) -> int:
 
     if args.list:
         return await do_list(session)
+
+    if args.fit:
+        return await do_fit(api, session, args)
 
     if args.sync_certs or args.renew_cert:
         if args.renew_cert and not (args.slot and _keyfile(args.slot).exists()):
@@ -382,7 +404,7 @@ async def run(args: argparse.Namespace, version: str) -> int:
         return 3 if (res["problems"] or res["renew_failed"]) else 0
 
     if not args.slot:
-        print("--slot is required (or use --list)", file=sys.stderr)
+        print("--slot is required (or use --list or --fit)", file=sys.stderr)
         return 2
 
     # The daily certificate check runs as part of a mint, and a failure in it
@@ -411,8 +433,13 @@ async def run(args: argparse.Namespace, version: str) -> int:
 
     user_tier = api.user_tier if api.user_tier is not None else 0
     pick = None
-    cands = mint_logic.candidate_servers(sl.logicals, args.country, args.streaming, user_tier,
-                                         ServerFeatureEnum.STREAMING)
+    if args.streaming:
+        cands, prefer = mint_logic.streaming_candidates(
+            sl.logicals, args.country, user_tier, ServerFeatureEnum.STREAMING, args.pool_target,
+            lambda m: print(m, file=sys.stderr))
+    else:
+        cands, prefer = mint_logic.candidate_servers(
+            sl.logicals, args.country, False, user_tier, ServerFeatureEnum.STREAMING), None
     cands = mint_logic.without_skipped(
         cands, [e for e in args.skip_endpoints.split(",") if e],
         lambda m: print(m, file=sys.stderr))
@@ -444,7 +471,7 @@ async def run(args: argparse.Namespace, version: str) -> int:
                     sibling_entries=[e for e in args.exclude_endpoints.split(",") if e],
                     banned_prefixes=banned, good_prefixes=good, good_prefixes24=good24,
                     pool_target=args.pool_target, explore_p=args.explore,
-                    reuse_min_s=args.reuse_min_s, log=lambda m: print(m, file=sys.stderr))
+                    reuse_min_s=args.reuse_min_s, prefer=prefer, log=lambda m: print(m, file=sys.stderr))
                 use_legacy = False
             # else: empty or unreadable ledger — fall through to legacy.
         except Exception as e:
@@ -452,9 +479,13 @@ async def run(args: argparse.Namespace, version: str) -> int:
             pick = None
             use_legacy = True
     if use_legacy:
-        # No --ledger, or empty/unreadable ledger, or ledger-aware
-        # selection blew up: legacy behaviour, unchanged.
-        pick = pick_server(sl, args.country, args.streaming, user_tier)
+        # No --ledger (the DNS tunnel), or an empty or unreadable ledger, or the
+        # ledger-aware selection blew up: a random server in the nearest city,
+        # Ultra first (mint_logic.nearest_pick), from the candidates the skip
+        # list has already filtered, without the excluded endpoints.
+        pick = mint_logic.nearest_pick(
+            cands, exclude=[e for e in args.exclude_endpoints.split(",") if e],
+            prefer=prefer, log=lambda m: print(m, file=sys.stderr))
     if not pick:
         print(f"no servers matched country={args.country} streaming={args.streaming} tier={user_tier}",
               file=sys.stderr)
@@ -536,9 +567,12 @@ def main() -> int:
         print("run as root", file=sys.stderr)
         return 2
     p = argparse.ArgumentParser()
-    p.add_argument("--slot", help="e.g. proton-1 (required unless --list)")
+    p.add_argument("--slot", help="e.g. proton-1 (required unless --list or --fit)")
     p.add_argument("--country", default="US")
-    p.add_argument("--streaming", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--streaming", action=argparse.BooleanOptionalAction, default=True,
+                   help="prefer servers with Proton's streaming flag; when the country has fewer of "
+                        "them than --pool-target, the others are drawn after them (default). "
+                        "--no-streaming ignores the flag")
     p.add_argument("--netshield", type=int, choices=(0, 1, 2), default=netshield_level(),
                    help="0=off 1=malware 2=malware+ads+trackers (default from PROTEUS_NETSHIELD_LEVEL)")
     p.add_argument("--out-dir", default="/etc/proteus/wg/proton/auto")
@@ -548,6 +582,10 @@ def main() -> int:
                         "or lost key or a new NetShield level; --renew-cert renews a "
                         "certificate with the same key)")
     p.add_argument("--list", action="store_true", help="list persistent devices and exit")
+    p.add_argument("--fit", action="store_true",
+                   help="print what the account and --country offer as KEY=value lines, and exit "
+                        "without minting")
+    p.add_argument("--slots", type=int, default=5, help="with --fit: the number of rotating slots")
     p.add_argument("--sync-certs", action="store_true",
                    help="save every slot's current certificate for proton-agent, renew any that "
                         "lacks an account group or expires within 30 days, and exit")
@@ -564,7 +602,7 @@ def main() -> int:
                    help="mandatory or advisory; anything but 'mandatory' is advisory: the canary "
                         "verdicts, their 1005s included, stay out of the draw")
     p.add_argument("--exclude-endpoints", default="",
-                   help="comma-separated entry IPs held by this slot and its siblings")
+                   help="comma-separated entry IPs held by this tunnel and its siblings")
     p.add_argument("--skip-endpoints", default="",
                    help="comma-separated entry IPs that gave no working tunnel recently")
     p.add_argument("--attempt", type=int, default=1, help="verdict-attempt number (odd attempts explore)")
@@ -600,7 +638,7 @@ def main() -> int:
     # A retired version can delete the login before any call answers 5003, so
     # a mint also checks versions.yml once a day; see app_version.daily_check.
     version = app_version.effective()
-    if args.slot and not (args.list or args.sync_certs or args.renew_cert):
+    if args.slot and not (args.list or args.fit or args.sync_certs or args.renew_cert):
         version = app_version.daily_check(version, log)
     # A 5003 (retired app version) refreshes the version from versions.yml and
     # retries once with a new session; see app_version.py.

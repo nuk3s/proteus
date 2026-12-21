@@ -16,7 +16,10 @@ dispatchable origins and they are mapped differently:
   The ruleset skips @source_pin for it and we write only the destination
   entry: trusted traffic is dispatched per destination.
 
-Each decision is balanced by pick_distributed (fresh score, not degraded,
+A slot that is draining or in probation (a rotation is running, or its new
+exit is not yet verified) is left out first, while another slot can take the
+assignment; see _drain_step. Each decision is then balanced by
+pick_distributed (fresh score, not degraded,
 cf ok first, playable preferred, at or above SCORE_FLOOR when any slot is,
 within SPREAD_BAND of the best, least-loaded) against the one map it lands in. We then set the packet's fwmark
 and accept it, and policy routing steers it to the slot's namespace. Later
@@ -106,6 +109,9 @@ from dispatcher_logic import (
     parse_source_pin_elements_with_ttl, parse_get_element_mark,
     pick_distributed, prefer_cf_clean, is_pinnable_source, is_udm_tunnel_source,
     build_status_snapshot,
+    load_drain_markers, load_drain_done, open_drain_markers, drain_phase,
+    excluded_slots, prefer_not_excluded, drain_sweep_marks, probation_verdict,
+    load_ledger,
 )
 import ipaddress
 import trusted
@@ -323,6 +329,31 @@ LOAD_CACHE_TTL_S = 2.0
 # out. See pick().
 EMPTY_REREAD_S = 1.0
 LOG_PATH = "/var/log/proteus/dispatcher.log"
+
+# Graceful rotation (architecture.md, "Drain, probation, and return during a rotation").
+# The rotation unit writes DRAIN_DIR/<slot>.marker; the dispatcher writes
+# <slot>.done and the ledger, and nothing else writes either. /run is tmpfs,
+# so a reboot leaves every slot live and the ledger empty. Same override name
+# as drainlib.sh. Set it in proteus-local.env, the one file that both the
+# dispatcher and the rotation unit read.
+DRAIN_DIR = os.environ.get("PROTEUS_DRAIN_DIR", "/run/proteus/drain")
+# Outside DRAIN_DIR on purpose: the directory's mtime is what tells the
+# janitor that a marker changed, and the ledger is rewritten on every sweep.
+LEDGER_PATH = "/run/proteus/drain-ledger.json"
+# The janitor thread wakes this often to look for a change in DRAIN_DIR. The
+# full pass still runs every JANITOR_INTERVAL; between passes it runs only the
+# drain step, and only when the directory changed or, while a marker is open,
+# every DRAIN_TICK_S (so a probation is judged within seconds of passing).
+JANITOR_TICK_S = 1
+DRAIN_TICK_S = 5
+# At most this many hosts are remembered for return: the size of source_pin,
+# so it can never hold more rows than there can be pins.
+LEDGER_MAX = 256
+# How long after a change to DRAIN_DIR its cached view is not trusted. Inode
+# times come from the kernel's coarse clock, so a writer's temporary file and
+# its rename can land in the same tick: a read between the two would cache a
+# view without the new marker under the mtime the rename leaves behind.
+DRAIN_RACY_NS = 1_000_000_000
 QUEUE_NUM = 0
 SNAPSHOT = "/run/proteus/dispatcher-status.json"
 
@@ -346,6 +377,26 @@ def write_snapshot(snap: dict) -> None:
             pass
         os.rename(tmp, SNAPSHOT)
     except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write(path: str, text: str, mode: int) -> None:
+    """Write `text` to `path` through a temporary file in the same directory
+    and a rename, so a reader sees the old file or the new one, never half of
+    one. The temporary name starts with a dot, which the readers' globs skip."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=f".{os.path.basename(path)}.")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
         try:
             os.unlink(tmp)
         except OSError:
@@ -433,6 +484,21 @@ class Dispatcher:
         # limits pick()'s re-read of an empty list, so a racy store from the
         # janitor thread costs at most one extra or one delayed read.
         self._read_at = float("-inf")
+        # DRAIN_DIR as last read: (mtime_ns or None, every marker, every .done,
+        # the open markers). One tuple, replaced whole, so pick() on the main
+        # thread and the drain step on the janitor thread never see half of
+        # one. See _drain_files.
+        self._drain_cache: tuple = (None, {}, {}, {})
+        # Monotonic time pick() last logged a failed drain view.
+        self._drain_err_at = float("-inf")
+        # Hosts swept off an excluded slot, to move back once it is verified:
+        # source address -> {"home": mark, "at": epoch}. Janitor thread only.
+        self._ledger: dict[str, dict[str, int]] = load_ledger(LEDGER_PATH)
+        # janitor_tick's schedule, in monotonic seconds, and the DRAIN_DIR
+        # mtime it last acted on. Janitor thread only.
+        self._next_pass = float("-inf")
+        self._drain_step_at = float("-inf")
+        self._drain_seen: int | None = None
         self.reload()
 
     def request_reload(self) -> None:
@@ -584,6 +650,13 @@ class Dispatcher:
             if not instances:
                 return None
 
+        # A draining or probation slot takes no new clients while another
+        # slot can carry them. prefer_not_excluded never empties the list and
+        # never narrows it to degraded slots only, and the two fallbacks below
+        # see the narrowed list too, so a drain can steer a pick but never
+        # turn it into a drop or send it to a dead exit.
+        instances = self._without_excluded(instances)
+
         # 1. Distribute new assignments across the good slots (fresh, non-
         #    degraded, at or above SCORE_FLOOR when any slot is, within
         #    SPREAD_BAND of the best), least-loaded first.
@@ -607,6 +680,63 @@ class Dispatcher:
             len(instances),
         )
         return random.choice(prefer_cf_clean(instances, HEALTH_DIR))
+
+    def _without_excluded(self, instances: list[tuple[str, int]]) -> list[tuple[str, int]]:
+        """`instances` without the excluded slots (see prefer_not_excluded).
+
+        A tier of the narrowing counts only when it holds a slot that is not
+        degraded (_is_healthy, the same STATUS test pick_distributed and the
+        second fallback apply). Otherwise a healthy slot that is draining
+        would lose to a dead one, and every new client would be pinned to an
+        exit that passes no traffic for the length of the rotation.
+
+        On the NFQUEUE path, so any failure here keeps the full list: a broken
+        drain file or a bug in this feature must cost the drain, never the
+        flow.
+        """
+        try:
+            view = self._drain_files()[2]
+            if not view:
+                return instances
+            return prefer_not_excluded(instances, excluded_slots(view, int(time.time())),
+                                       _is_healthy)
+        except Exception:
+            # Once a minute at most: this runs per new flow, and a failure
+            # that persists would otherwise log a traceback for every one.
+            mono = time.monotonic()
+            if mono - self._drain_err_at >= 60:
+                self._drain_err_at = mono
+                log.exception("drain view failed; picking from every slot")
+            return instances
+
+    def _drain_files(self) -> tuple[dict, dict, dict]:
+        """(every marker, every .done, the open markers) of DRAIN_DIR.
+
+        One os.stat per call; the files are re-read only when the directory's
+        mtime has moved (every writer renames into place, which moves it) or
+        when the last read came within DRAIN_RACY_NS of a change. A missing
+        directory is no drain at all.
+        """
+        try:
+            key = os.stat(DRAIN_DIR).st_mtime_ns
+        except OSError:
+            self._drain_cache = (None, {}, {}, {})
+            return {}, {}, {}
+        cache = self._drain_cache
+        if cache[0] is not None and cache[0] == key:
+            return cache[1], cache[2], cache[3]
+        markers = load_drain_markers(DRAIN_DIR)
+        done = load_drain_done(DRAIN_DIR)
+        view = open_drain_markers(markers, done)
+        trusted_key = key if time.time_ns() - key > DRAIN_RACY_NS else None
+        self._drain_cache = (trusted_key, markers, done, view)
+        return markers, done, view
+
+    def _drain_dir_mtime(self) -> int | None:
+        try:
+            return os.stat(DRAIN_DIR).st_mtime_ns
+        except OSError:
+            return None
 
     def handle(self, pkt) -> None:
         try:
@@ -732,13 +862,22 @@ class Dispatcher:
             return dict(self._flow_counts)
 
     def janitor_once(self) -> None:
-        """One pass: re-read the instance list, evict map entries whose mark
-        belongs to a degraded slot or to one that has stopped or been
-        removed, then publish a status snapshot for the web UI."""
+        """One pass: re-read the instance list, run the drain step (see
+        _drain_step), evict map entries whose mark belongs to a degraded slot
+        or to one that has stopped or been removed, then publish a status
+        snapshot for the web UI."""
         self._apply_pending_reload()
         entries = self._refresh_instances(" (found by the janitor's re-read)")
         with self._lock:
             instances = list(self._instances)
+        # Before the eviction, so a slot that degraded mid-drain has its
+        # hosts recorded for return before the eviction removes their pins.
+        # Its own try: a failing drain step must not stop the gone drain or
+        # the snapshot, which have nothing to do with it.
+        try:
+            self._drain_step(instances)
+        except Exception:
+            log.exception("drain step failed; will retry")
         self._evict_pins(instances, self._drainable_marks(entries))
         self._publish_snapshot(instances)
 
@@ -764,6 +903,188 @@ class Dispatcher:
             return set()
         return unclaimed & prev
 
+    def _drain_step(self, instances: list[tuple[str, int]] | None = None) -> None:
+        """Close finished markers, move recorded hosts back home, and sweep
+        the excluded slots, in that order. Janitor thread only.
+
+        The order matters. A probation that passes is closed first, so the
+        same step returns its hosts and no longer sweeps the slot. Return
+        comes before the sweep, so a host is never recorded and moved back in
+        one step. The gone drain (_drainable_marks) is not run here: it needs
+        reads JANITOR_INTERVAL apart, and this runs every few seconds.
+        """
+        if instances is None:
+            with self._lock:
+                instances = list(self._instances)
+        now = int(time.time())
+        markers, done, view = self._drain_files()
+        if not view and not self._ledger:
+            return
+        done = dict(done)
+        excluded = excluded_slots(view, now)
+        name_by_mark = {m: n for n, m in instances}
+        known = set(name_by_mark.values())
+
+        # 1. Close each open marker of a known slot that has expired or whose
+        #    probation now passes. Expiry already ended the exclusion; the
+        #    .done records it and stops the warning repeating. A failed write
+        #    is retried on the next step, and the deadline still applies.
+        for slot, marker in sorted(view.items()):
+            if slot not in known:
+                continue
+            phase = drain_phase(marker, now)
+            if phase == "expired":
+                if marker.phase == "probation":
+                    _ok, missing = probation_verdict(HEALTH_DIR, marker, now,
+                                                     instances, excluded)
+                    log.warning("%s probation expired after %ds after %s, still "
+                                "missing: %s; new clients may use it again, and "
+                                "its former hosts stay where they are", slot,
+                                now - marker.since, marker.outcome or "?",
+                                ", ".join(missing) or "nothing")
+                else:
+                    log.warning("%s drain expired while its rotation was still "
+                                "marked running; new clients may use it again",
+                                slot)
+                if self._write_done(slot, marker.id, "expired", now):
+                    done[slot] = (marker.id, "expired")
+                excluded.pop(slot, None)
+            elif phase == "probation":
+                ok, _missing = probation_verdict(HEALTH_DIR, marker, now,
+                                                 instances, excluded)
+                if not ok:
+                    continue
+                if self._write_done(slot, marker.id, "verified", now):
+                    done[slot] = (marker.id, "verified")
+                    excluded.pop(slot, None)
+                    log.info("%s verified %ds after %s; new clients resume",
+                             slot, now - marker.since, marker.outcome or "?")
+
+        # 2. Ledger upkeep: keep a row while its home is excluded, move the
+        #    host back once the home is verified, drop it otherwise.
+        returns: dict[str, int] = {}
+        drop: list[str] = []
+        for src, row in self._ledger.items():
+            home = name_by_mark.get(row["home"])
+            if home is None or now - row["at"] > PIN_TTL_S:
+                drop.append(src)
+            elif home in excluded:
+                continue
+            elif home in markers and done.get(home) == (markers[home].id, "verified"):
+                returns[src] = row["home"]
+            else:
+                drop.append(src)
+        if returns:
+            drop.extend(self._return_hosts(returns, name_by_mark))
+        if drop:
+            for src in drop:
+                self._ledger.pop(src, None)
+            self._write_ledger()
+
+        # 3. Sweep the excluded slots, when some slot fails no check.
+        marks = drain_sweep_marks(instances, excluded, HEALTH_DIR, now)
+        if marks:
+            self._sweep(marks, name_by_mark, view, now)
+
+    def _return_hosts(self, returns: dict[str, int],
+                      name_by_mark: dict[int, str]) -> list[str]:
+        """Re-pin each source in `returns` to its home mark. Returns the
+        sources whose rows are done with; when source_pin cannot be listed,
+        that is none, and every row waits for the next step.
+
+        A host with no pin left is not re-pinned: its pin expired or was
+        evicted, and its next flow is placed by pick() like any other. A host
+        already home needs nothing. The others lose their pin and get one on
+        the home mark; their open flows keep the exit they have, by conntrack.
+        """
+        listed = _nft_list_source_pin()
+        if listed is None:
+            return []
+        pins = dict(listed)
+        moved: Counter[int] = Counter()
+        for src, home in returns.items():
+            cur = pins.get(src)
+            if cur is None or cur == home:
+                continue
+            if not _nft_source_pin_remove(src):
+                continue
+            self._load_adjust(NFT_SOURCE_PIN_MAP, cur, -1)
+            if _nft_source_pin_insert(src, home) == INSERT_ADDED:
+                self._load_adjust(NFT_SOURCE_PIN_MAP, home, 1)
+                moved[home] += 1
+                log.debug("returned %s from 0x%x to %s", src, cur,
+                          name_by_mark.get(home, f"0x{home:x}"))
+        for home, n in sorted(moved.items()):
+            log.info("janitor: returned %d host(s) to %s", n,
+                     name_by_mark.get(home, f"0x{home:x}"))
+        return list(returns)
+
+    def _sweep(self, marks: set[int], name_by_mark: dict[int, str],
+               view: dict, now: int) -> None:
+        """Delete every map entry on `marks`, destinations first.
+
+        The ruleset reads @source_pin before @vpn_dispatch, so a host whose
+        pin went first would, for a moment, reach its known destinations
+        through the draining slot and never come back to the queue for them.
+        For the same reason the pins are left alone when vpn_dispatch cannot
+        be listed. Pinned hosts are written to the ledger before their pins
+        go, so a crash in between loses no return. Destinations are never
+        recorded: trusted traffic is placed per destination by pick().
+        """
+        dests = _nft_list_vpn_dispatch()
+        if dests is None:
+            return
+        moved: Counter[int] = Counter()
+        for key, mark in dests:
+            if mark in marks and _nft_vpn_dispatch_remove(key):
+                self._load_adjust(NFT_MAP, mark, -1)
+                moved[mark] += 1
+                log.debug("swept dest %s off %s", key, name_by_mark.get(mark))
+        pins = _nft_list_source_pin()
+        if pins is not None:
+            leaving = [(src, mark) for src, mark in pins if mark in marks]
+            recorded = False
+            for src, mark in leaving:
+                marker = view.get(name_by_mark.get(mark))
+                if marker is None or not marker.return_on:
+                    continue
+                # First home wins: a host moved A -> B, then off B, belongs on A.
+                if src in self._ledger or len(self._ledger) >= LEDGER_MAX:
+                    continue
+                self._ledger[src] = {"home": mark, "at": now}
+                recorded = True
+            if recorded:
+                self._write_ledger()
+            for src, mark in leaving:
+                if _nft_source_pin_remove(src):
+                    self._load_adjust(NFT_SOURCE_PIN_MAP, mark, -1)
+                    moved[mark] += 1
+                    log.debug("swept pin %s off %s", src, name_by_mark.get(mark))
+        if moved:
+            log.info("janitor: moved %d map entries off excluded slot(s) %s",
+                     sum(moved.values()),
+                     ", ".join(name_by_mark.get(m, f"0x{m:x}") for m in sorted(moved)))
+
+    def _write_done(self, slot: str, marker_id: str, result: str, now: int) -> bool:
+        """Close a marker: write DRAIN_DIR/<slot>.done through a temporary
+        file and a rename. False (logged) when the write failed."""
+        try:
+            _atomic_write(os.path.join(DRAIN_DIR, f"{slot}.done"),
+                          f"ID={marker_id}\nRESULT={result}\nAT={now}\n", 0o644)
+        except OSError as e:
+            log.error("could not write %s.done (%s); will retry", slot, e)
+            return False
+        return True
+
+    def _write_ledger(self) -> None:
+        """Persist the ledger (mode 0600: it lists client addresses), so a
+        dispatcher restart still moves hosts back. A failed write is logged;
+        the rows stay in memory and the next change writes them again."""
+        try:
+            _atomic_write(LEDGER_PATH, json.dumps(self._ledger, sort_keys=True), 0o600)
+        except OSError as e:
+            log.error("could not write the drain ledger (%s)", e)
+
     def _evict_pins(self, instances: list[tuple[str, int]],
                     gone: set[int] = frozenset()) -> None:
         """Drop entries pointing at a degraded or gone slot from BOTH
@@ -781,13 +1102,13 @@ class Dispatcher:
         _drainable_marks). Their entries are worse off than a degraded slot's:
         the traffic is dropped, not merely slow.
 
-        Rotation deliberately needs none of this: rotate-slot.sh replaces the
-        WireGuard endpoint inside a slot's namespace and never touches the
-        slot's fwmark or routing table (vpnns-up.sh derives FWMARK from the
-        slot index, so it is stable across a rotation), which is why an
-        existing mark keeps routing correctly into the same, now-rotated
-        namespace. Only degradation, or the slot going away, makes a mark
-        worth dropping.
+        A rotation is handled by _drain_step instead. The slot's fwmark is
+        stable across it (vpnns-up.sh derives FWMARK from the slot index), but
+        the promotion tears the namespace down and builds it again around the
+        new exit, so every flow still on the slot breaks at that moment and
+        its clients come back with a new exit IP. The drain step moves the
+        entries to a slot that is failing no check before that, and moves the
+        hosts back once the new exit is verified.
         """
         bad_marks = degraded_marks(instances, HEALTH_DIR)
         if not bad_marks and not gone:
@@ -844,27 +1165,73 @@ class Dispatcher:
         now = time.time()
         raw = _nft_list_source_pin_with_ttl()
         pins: dict[str, tuple[str, float]] = {}
+        name_by_mark = {m: n for n, m in instances}
         if raw is not None:
-            name_by_mark = {m: n for n, m in instances}
             for src, mark, ttl_remaining in raw:
                 name = name_by_mark.get(mark)
                 if name is None or ttl_remaining is None:
                     continue
                 pins[src] = (name, now + ttl_remaining)
-        snap = build_status_snapshot(pins, self.flow_counts_snapshot(), now)
+        away = {src: name_by_mark[row["home"]] for src, row in self._ledger.items()
+                if row["home"] in name_by_mark}
+        snap = build_status_snapshot(pins, self.flow_counts_snapshot(), now, away)
         try:
             write_snapshot(snap)
         except OSError:
             log.exception("failed to write status snapshot")
 
-    def janitor_loop(self) -> None:
-        log.info("janitor thread started (interval=%ds)", JANITOR_INTERVAL)
-        while True:
+    def janitor_tick(self, now: float) -> None:
+        """One wake-up of the janitor thread at monotonic time `now`.
+
+        The full pass runs every JANITOR_INTERVAL, counted from the end of the
+        previous one as it always was, because _drainable_marks needs its two
+        reads that far apart. Between passes only the drain step runs: at once
+        when DRAIN_DIR changed (a rotation started or ended), and every
+        DRAIN_TICK_S while a marker is open (a probation passing its checks).
+
+        The mtime is read again after the step, because the step's own writes
+        move it too: a .done rename, or a failed write's temporary file on a
+        full /run. Counting those as changes would run the step, and repeat
+        its warnings, at every tick. A marker a rotation writes during the
+        step is still seen, by the DRAIN_TICK_S path, within seconds.
+        """
+        if now >= self._next_pass:
+            started = time.monotonic()
             try:
                 self.janitor_once()
             except Exception:
                 log.exception("janitor pass failed; will retry")
-            time.sleep(JANITOR_INTERVAL)
+            self._drain_seen = self._drain_dir_mtime()
+            self._drain_step_at = now
+            # The pass's own duration is added, so the gap between the end of
+            # one pass and the start of the next stays JANITOR_INTERVAL.
+            self._next_pass = now + (time.monotonic() - started) + JANITOR_INTERVAL
+            return
+        seen = self._drain_dir_mtime()
+        changed = seen != self._drain_seen
+        due = now - self._drain_step_at >= DRAIN_TICK_S and bool(self._drain_files()[2])
+        if not (changed or due):
+            return
+        self._drain_step_at = now
+        try:
+            self._drain_step()
+            # The web UI shows where each host is during a rotation, so it
+            # needs the moves now and not at the next full pass.
+            with self._lock:
+                instances = list(self._instances)
+            self._publish_snapshot(instances)
+        except Exception:
+            log.exception("drain step failed; will retry")
+        self._drain_seen = self._drain_dir_mtime()
+
+    def janitor_loop(self) -> None:
+        log.info("janitor thread started (interval=%ds)", JANITOR_INTERVAL)
+        while True:
+            try:
+                self.janitor_tick(time.monotonic())
+            except Exception:
+                log.exception("janitor tick failed; will retry")
+            time.sleep(JANITOR_TICK_S)
 
 
 def _log_loaded(instances: list[tuple[str, int]], why: str = "") -> None:

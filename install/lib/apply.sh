@@ -130,12 +130,34 @@ install_repo_files() {
     # `systemctl start` of a unit that Wants=nftables.service loads and starts
     # it. Live that early is fine: the helper only queues jobs (--no-block), so
     # apply_network's own blocking systemctl calls cannot deadlock on it.
+    # The egress-gate drop-ins (networking.service.d and ifup@.service.d) are
+    # left to install_egress_gate at --confirm: installed here, a reverted or
+    # abandoned install would leave a gate that no ruleset on a fresh box
+    # passes, and the next reboot would bring up no network at all.
     for f in "$REPO_ROOT"/etc/systemd/system/*.d/*.conf; do
         [[ -f "$f" ]] || continue
+        [[ "$(basename "$f")" == proteus-egress-gate.conf ]] && continue
         d="/etc/systemd/system/$(basename "$(dirname "$f")")"
         install -d -o root -g root -m 0755 "$d"
         install -o root -g root -m 0644 "$f" "$d/$(basename "$f")"
     done
+}
+
+# install_egress_gate: the drop-ins that keep networking.service and
+# ifup@.service from raising the network without a firewall whose output
+# policy is drop (proteus-egress-gate.sh; the failsafe ruleset of
+# proteus-nft-failsafe.service passes it). confirm() calls this through
+# arm_boot_firewall once the proteus ruleset is confirmed.
+# Non-zero if a file could not be installed.
+install_egress_gate() {
+    local f d rc=0
+    for f in "$REPO_ROOT"/etc/systemd/system/*.d/proteus-egress-gate.conf; do
+        [[ -f "$f" ]] || continue
+        d="/etc/systemd/system/$(basename "$(dirname "$f")")"
+        install -d -o root -g root -m 0755 "$d" \
+            && install -o root -g root -m 0644 "$f" "$d/$(basename "$f")" || rc=1
+    done
+    return "$rc"
 }
 
 # Kernel settings from the repo's etc/sysctl.d, installed under the same names
@@ -286,7 +308,16 @@ apply_network() {
     # out the client interface. The guards do not stop them (a slot veth is an
     # allowed way out), so nothing counts it either.
     sysctl -qw net.ipv4.fwmark_reflect=0
-    install -o root -g root -m 0644 /dev/stdin /etc/sysctl.d/99-proteus.conf <<< $'net.ipv4.ip_forward=1\nnet.ipv4.fwmark_reflect=0'
+    # IPv6 off on the two interfaces proteus owns. It is IPv4 only, and a
+    # router advertisement would otherwise give the box a native IPv6 address,
+    # which its own ICMPv6, apt, and NTP traffic could use (see
+    # etc/sysctl.d/90-proxy-hardening.conf). A dot in an interface name (a VLAN
+    # subinterface) is a slash in a sysctl key.
+    local v6_mgmt="net.ipv6.conf.${MGMT_IFACE//./\/}.disable_ipv6=1"
+    local v6_client="net.ipv6.conf.${CLIENT_IFACE//./\/}.disable_ipv6=1"
+    sysctl -qw "$v6_mgmt" "$v6_client" \
+        || warn "could not turn IPv6 off on $MGMT_IFACE and $CLIENT_IFACE now; the next boot applies /etc/sysctl.d/99-proteus.conf"
+    install -o root -g root -m 0644 /dev/stdin /etc/sysctl.d/99-proteus.conf <<< $'net.ipv4.ip_forward=1\nnet.ipv4.fwmark_reflect=0\n'"$v6_mgmt"$'\n'"$v6_client"
     # The loads above leave our values running whatever the other sysctl.d
     # files say, but at boot a file that sorts after ours wins. Nothing here
     # would show that before the next reboot, so say it now.
@@ -339,4 +370,18 @@ confirm() {
     fi
     systemctl reset-failed "${REVERT_UNIT}.service" "${REVERT_UNIT}.timer" 2>/dev/null || true
     log "revert timer cancelled; ruleset kept"
+    arm_boot_firewall
+}
+
+# arm_boot_firewall: make every later boot load the ruleset before the network
+# comes up. The kernel already forwards after a reboot (99-proteus.conf), and
+# Debian leaves nftables.service disabled, so a box that stopped between here
+# and enable_services (a login that failed, a plan that does not fit) and was
+# then rebooted would route the client VLAN to the uplink with no firewall.
+arm_boot_firewall() {
+    install_egress_gate \
+        || warn "egress-gate drop-ins not installed; the network can come up without a firewall if $NFT_CONF fails to load at boot"
+    systemctl daemon-reload
+    systemctl enable nftables.service proteus-nft-failsafe.service \
+        || { die "could not enable the firewall for the next boot. Do not reboot this box; fix the error above, then re-run install.sh --confirm"; return 1; }
 }

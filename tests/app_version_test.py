@@ -398,7 +398,7 @@ def test_proton_mint_runs_the_daily_check_before_a_mint_only():
     assert "app_version.daily_check(" in src
     # --list, --refresh-app-version and the certificate modes (--sync-certs,
     # --renew-cert, which also take --slot) must not trigger it.
-    assert re.search(r"if args\.slot and not \(args\.list or args\.sync_certs or args\.renew_cert\):\n"
+    assert re.search(r"if args\.slot and not \(args\.list or args\.fit or args\.sync_certs or args\.renew_cert\):\n"
                      r"\s+version = app_version\.daily_check\(", src)
 
 
@@ -416,10 +416,11 @@ def test_scripts_take_the_version_from_app_version(script):
 
 def test_proton_mint_turns_a_5003_into_retired_at_every_api_call():
     src = (BIN / "proton-mint").read_text()
-    # fetch_server_list, the device list, the persistent register, and the
-    # certificate sync's request wrapper are the four API call sites; each
-    # except block re-raises a 5003 as Retired.
-    assert src.count("raise app_version.Retired(") == 4
+    # fetch_server_list, the device list, the persistent register, the
+    # certificate sync's request wrapper, and the two calls of the fit check (the
+    # account and the server list) are the six API call sites; each except block
+    # re-raises a 5003 as Retired.
+    assert src.count("raise app_version.Retired(") == 6
     assert "run_with_refresh(" in src
     assert "--refresh-app-version" in src
     # The manual refresh takes the exit code from refresh_status, never from

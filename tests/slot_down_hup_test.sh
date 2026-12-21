@@ -45,8 +45,11 @@ echo "\$* state=\$state" >> "$WORK/systemctl.log"
 exit 0
 EOF
 chmod +x "$WORK/stub/"*
+# The system's own program: a wrapper script earlier on PATH would need more
+# than the stripped PATH below gives it.
+real_tool() { local d; for d in /usr/bin /bin; do [[ -x "$d/$1" ]] && { echo "$d/$1"; return; }; done; command -v "$1"; }
 # The few real tools the script needs, and no systemctl among them.
-for t in dirname rm xargs; do ln -s "$(command -v "$t")" "$WORK/tools/$t"; done
+for t in dirname rm xargs; do ln -s "$(real_tool "$t")" "$WORK/tools/$t"; done
 
 # down <instance> [PATH]: run the copy the way systemd does (clean env).
 down() {

@@ -16,6 +16,7 @@ import time
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import dispatcher_logic
 import ledger
 import trusted
 import ui_logic
@@ -30,6 +31,7 @@ FAVICON = os.environ.get("PROTEUS_UI_FAVICON", "/etc/proteus/ui/favicon.svg")
 STATE_DIR = os.environ.get("PROTEUS_UI_STATE_DIR", "/etc/proteus/state")
 HEALTH_DIR = os.environ.get("PROTEUS_UI_HEALTH_DIR", "/run/proteus-slot-health")
 RUN_DIR = os.environ.get("PROTEUS_UI_RUN_DIR", "/run/proteus")
+DRAIN_DIR = os.environ.get("PROTEUS_DRAIN_DIR", f"{RUN_DIR}/drain")
 CHECKS_FILE = "/etc/proteus/checks.json"
 CANARIES_FILE = "/etc/proteus/canaries.json"
 TRUSTED_FILE = "/etc/proteus/trusted.json"
@@ -117,10 +119,38 @@ def broker(cmd: dict) -> dict:
         return {"ok": False, "error": f"broker unreachable: {e.strerror}"}
 
 
+def drain_state(names: list[str], env: dict, now: int) -> dict[str, dict]:
+    """The drain and probation state per slot, judged by the dispatcher's own
+    rules. Those read two settings when the module is imported, so a setting
+    changed since the panel started is applied here. A fault costs only this
+    part of the page."""
+    try:
+        try:
+            dispatcher_logic.SCORE_FLOOR = float(env.get("PROTEUS_SCORE_FLOOR") or 70)
+        except ValueError:
+            dispatcher_logic.SCORE_FLOOR = 70.0
+        dispatcher_logic.CF_REQUIRED = ui_logic.cf_tier(env.get("PROTEUS_CF_TIER")) == "mandatory"
+        view = dispatcher_logic.load_drain_view(DRAIN_DIR)
+        excluded = dispatcher_logic.excluded_slots(view, now)
+        # probation_verdict only passes the marks through.
+        instances = [(n, 0) for n in names if n.startswith("proton-")]
+        missing = {s: dispatcher_logic.probation_verdict(
+                       HEALTH_DIR, view[s], now, instances, excluded)[1]
+                   for s, phase in excluded.items() if phase == "probation"}
+        return ui_logic.drain_summary(view, now, missing)
+    except Exception:
+        log.exception("drain state unavailable")
+        return {}
+
+
 def status() -> dict:
     now = time.time()
+    env = ui_logic.parse_kv(read("/etc/proteus/proteus.env"))
+    env.update(ui_logic.parse_kv(read("/etc/proteus/proteus-local.env")))
     slots = []
-    for name in list_slots():
+    names = list_slots()
+    drains = drain_state(names, env, int(now))
+    for name in names:
         # Display metadata (LOGICAL_NAME/EXIT_COUNTRY/EXIT_IP/MINTED_AT) lives
         # in a separate .meta sidecar, not the .state file — the .state file
         # is dot-sourced as root by repopulate-wg-peers.sh/vpnns-down.sh, so
@@ -145,6 +175,8 @@ def status() -> dict:
             rotating=unit_active(name),
             now=now,
             cf=ui_logic.parse_kv(read(f"{HEALTH_DIR}/.cf-state.{name}")),
+            playability=ui_logic.parse_kv(read(f"{HEALTH_DIR}/.playability-state.{name}")),
+            drain=drains.get(name),
         ))
     history = []
     for line in read(f"{RUN_DIR}/rotation-history.jsonl").splitlines():
@@ -163,8 +195,6 @@ def status() -> dict:
     # disp.get() below into an AttributeError and 500 the whole page.
     if not isinstance(disp, dict):
         disp = {}
-    env = ui_logic.parse_kv(read("/etc/proteus/proteus.env"))
-    env.update(ui_logic.parse_kv(read("/etc/proteus/proteus-local.env")))
     # Same reader the probes use, so the panel lists exactly the basket that
     # runs: canary_urls drops bad entries, dedupes and truncates to MAX_CANARIES,
     # where parse_canaries is all-or-nothing (that is the broker's job).
@@ -189,6 +219,7 @@ def status() -> dict:
         "slots": slots,
         "history": history[-50:][::-1],
         "clients": disp.get("pins", []),
+        "away": disp.get("away") if isinstance(disp.get("away"), dict) else {},
         "knobs": {"values": {k: env.get(k) for k in ui_logic.KNOBS},
                   "schema": ui_logic.knob_schema()},
         "checks": {"builtin": ui_logic.builtin_checks(cf_tier, canaries),
@@ -199,6 +230,12 @@ def status() -> dict:
         "canary_stats": led["canaries"],
         "pool": led["pool"],
     }
+
+
+_PLAIN_TEXT = b"This panel uses HTTPS. Open the same address with https:// in front.\n"
+PLAIN_HTTP_REPLY = (b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                    b"Connection: close\r\nContent-Length: %d\r\n\r\n%s"
+                    % (len(_PLAIN_TEXT), _PLAIN_TEXT))
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -212,6 +249,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def setup(self):
+        # A browser pointed at http:// would otherwise only see the connection
+        # reset. A TLS handshake starts with byte 0x16; anything else gets one
+        # plain sentence and is closed, before any path or header is looked at.
+        first = self.request.recv(1, socket.MSG_PEEK)
+        if first and first != b"\x16":
+            self.request.recv(65536)
+            self.request.sendall(PLAIN_HTTP_REPLY)
+            raise ConnectionAbortedError("plain HTTP on the HTTPS port")
         # TLS handshake happens HERE, inside the worker thread (see TLSServer).
         # StreamRequestHandler.setup() then re-applies self.timeout to the
         # wrapped socket for the request itself.
@@ -270,7 +315,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Content-Security-Policy",
                              "default-src 'none'; style-src 'unsafe-inline'; "
-                             "img-src 'self'; "
+                             "img-src 'self'; font-src data:; "
                              "script-src 'unsafe-inline'; connect-src 'self'")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")

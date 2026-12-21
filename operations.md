@@ -128,6 +128,12 @@ The privileged broker (`proteus-ui-apply.service`) listens on the unix socket
 `/run/proteus/apply.sock`, group `proteus-ui`, socket-activated. The web daemon
 (`proteus-ui.service`) holds no root; it can only ask the broker to act.
 
+The regular speed probes download 25 MB every ten minutes, about 3.6 GB a day for any number of
+slots. On a metered or slow line, add `PROTEUS_THROUGHPUT_CHECK=off` to
+`/etc/proteus/proteus-local.env` by hand; the next warmup pass reads it. Each slot then keeps the
+speed that its rotation measured, and only a slot with no reading, for example after a reboot, is
+still probed once.
+
 Logging posture: the UI writes no access log. Rotation history is RAM-only, capped at the last 50
 events, and is lost on reboot. As of this feature the dispatcher no longer logs per-client flow
 lines at the default level (moved to DEBUG); the box keeps no browsing trail by default.
@@ -264,6 +270,58 @@ The table lists the reason codes that matter here, with the names that Proton's 
 | 86104 | restricted server | another server; Proton's clients wait for the server to unblock |
 | 86110 to 86115 | too many sessions for the plan | close sessions on other devices |
 
+## Tunnel MTU and fragmentation (`PROTEUS_WG_MTU`)
+
+Each tunnel's WireGuard interface `wg0` gets the MTU in `PROTEUS_WG_MTU`, which defaults to 1420. The tunnel's namespace also clamps the maximum segment size (MSS) that forwarded TCP connections announce in their handshakes, in both directions, to the MTU minus 40 bytes for IPv4 and minus 60 for IPv6. WireGuard adds 60 bytes to each packet when the server's address is IPv4 and 80 when it is IPv6, so an MTU of 1420 fits a 1500-byte path in both cases.
+
+A narrower path needs a smaller value, because otherwise every full-size packet is split into fragments on the way, and a stream of fragments runs at a fraction of the line rate. One case is a router that sends the gateway's own traffic through another VPN tunnel whose MTU is 1420: the slots' packets then travel inside that tunnel, and `PROTEUS_WG_MTU=1360` makes them fit. Set the value in `/etc/proteus/proteus.env`. Each tunnel picks it up at its next bring-up. To apply it to a running tunnel without a rebuild, set the MTU and add the clamp chain by hand (shown for `proton-1` and 1360; repeat for each tunnel):
+
+```bash
+sudo ip -n ns-proton-1 link set wg0 mtu 1360
+sudo ip netns exec ns-proton-1 nft 'add chain inet filter mss { type filter hook forward priority mangle; policy accept; }'
+sudo ip netns exec ns-proton-1 nft 'add rule inet filter mss meta nfproto ipv4 tcp flags & syn == syn tcp option maxseg size > 1320 tcp option maxseg size set 1320'
+sudo ip netns exec ns-proton-1 nft 'add rule inet filter mss meta nfproto ipv6 tcp flags & syn == syn tcp option maxseg size > 1300 tcp option maxseg size set 1300'
+```
+
+The clamp affects only connections opened afterwards. To see whether fragments still arrive, count the fragments that the gateway receives for reassembly over ten seconds; under load the number should stay near zero:
+
+```bash
+nstat -n; sleep 10; nstat -az IpReasmReqds
+```
+
+A value outside 1280-1420 is ignored with a warning, and the tunnel comes up with 1420.
+
+## Receive packet steering (`proteus-rps.service`)
+
+A virtual NIC with one receive queue raises every interrupt on one CPU, and that CPU does the first stretch of work for each packet: reassembly, connection tracking, the firewall rules, and routing. Under load it becomes the busiest CPU. On one gateway at about 710 Mbps it was 65% busy while the other three sat near 40%. Receive packet steering (RPS) lets that CPU hand each packet to another one, chosen by a hash of the flow, so the work runs on every CPU and each flow stays on one of them. On that gateway the busiest CPU fell to about 55%, with no dropped packets.
+
+`proteus-rps.service` runs `proteus-rps.sh` at boot, because the setting lives in sysfs and does not survive a reboot. The script handles every NIC backed by a device (physical or virtio; veths, WireGuard, and dummy interfaces have none), or the list in `PROTEUS_RPS_IFACES`. It does not look for the default route, because at boot it runs before a DHCP uplink has its lease. It gives an interface with one receive queue RPS over every CPU, and turns RPS off on an interface with several queues, because those queues already spread the load. `PROTEUS_RPS=off` turns it off everywhere. Check and apply by hand:
+
+```bash
+cat /sys/class/net/<interface>/queues/rx-0/rps_cpus   # f = CPUs 0-3, 0 = off
+sudo systemctl restart proteus-rps.service; journalctl -u proteus-rps -n 5
+```
+
+## Boot egress gate and failsafe firewall
+
+Nothing in systemd requires `nftables.service`, so without further protection, a ruleset that fails to load at boot (a typo in a hand edit, a missing file, a user that a `meta skuid` rule names, or a kernel module missing after an update) still lets the network come up, and everything the box itself sends leaves unfiltered. Two pieces prevent that.
+
+- `proteus-nft-failsafe.service` runs early in boot, before `nftables.service`, and loads the table `inet proteus_failsafe`. Its forward chain drops everything, and its output chain drops everything except loopback, DHCP, replies on established connections, and traffic to private (RFC 1918) addresses. It accepts SSH and ping only from private addresses on the management side (it reads `PROTEUS_CLIENT_IFACE` from `/etc/proteus/proteus.env` and refuses that interface and `wg-udm`). `/etc/nftables.conf` starts with `flush ruleset`, so a successful main load replaces the failsafe table. If the main load fails, the failsafe stays, and the box is reachable from the LAN for repair but cannot reach the internet. The script loads nothing while the main ruleset is loaded, so starting the unit by hand on a running box changes nothing.
+- Drop-ins for `networking.service` and `ifup@.service` (`proteus-egress-gate.conf`) run `proteus-egress-gate.sh` first. It lets the unit start only when some loaded table has a filter chain on the output hook with policy drop: the main ruleset or the failsafe. With neither, the interfaces stay down. The drop-ins also pull the failsafe unit in, so it runs at boot even if nobody enabled it.
+
+If `nft list tables` still shows `inet proteus_failsafe` after the boot has finished, the main ruleset did not load. The journal of `proteus-nft-failsafe` reports at every boot that the failsafe was loaded, so that line alone does not mean a failure. After such a failure, fix `/etc/nftables.conf`, then load it with the set refill that the slots need:
+
+```bash
+sudo nft -c -f /etc/nftables.conf     # check the file first
+sudo systemctl restart nftables       # atomic load plus the set refill (see the nftables.service drop-in)
+```
+
+When neither ruleset loaded, the interfaces stay down and the gate's message is on the console. From the machine's console (the hypervisor's console for a VM), fix the file, then run `systemctl restart nftables`, then `systemctl start networking ifup@<management interface>`. To turn the failsafe off, run `systemctl disable proteus-nft-failsafe.service`. `systemctl mask` does not work, because the unit file sits where the mask link would go, and the gate drop-ins still pull the unit in, so remove them as well.
+
+The installer installs the gate drop-ins only at `--confirm`. A reverted or abandoned install on a fresh box therefore cannot leave a gate that no ruleset on the box passes.
+
+IPv6 is off on the management and client interfaces (`disable_ipv6=1`, written by the installer into `/etc/sysctl.d/99-proteus.conf`), and router advertisements and autoconfiguration are off everywhere else (`90-proxy-hardening.conf`). Proteus is IPv4 only: the kill switch, the routing guards, and a router's VPN routing all cover IPv4, so a router advertisement would otherwise give the box a native IPv6 address and default route that nothing filters.
+
 ## Add or replace a slot
 
 Rotation is automatic, but manual mint is occasionally needed:
@@ -299,6 +357,117 @@ sudo journalctl -u proteus-rotate-slot@proton-4.service -f
 ```
 
 Expect ~10-60s for mint + handshake + probes. On success you'll see "promoted" in the log.
+
+The rotation drains the slot first, so the log also shows the drain lines described in the next section, and the dispatcher's journal shows the sweep, the verdict, and the return.
+
+## Provisional exits
+
+A slot whose first mint found no exit that passes every gate holds a provisional exit (see `architecture.md`, "Rotation lifecycle"). The exit works, but it failed the gates that its `.meta` file names:
+
+```bash
+# No output means that no slot is provisional
+sudo grep -H '^PROVISIONAL=' /etc/proteus/state/proton-*.meta
+```
+
+| Reason | Failed gate | Setting to check |
+|---|---|---|
+| `speed` | the minimum speed | `PROTEUS_STREAMING_MIN_MBPS`, when the line itself is slow |
+| `canary` | a Cloudflare canary | `PROTEUS_CF_TIER=advisory`, when exits in the country rarely pass |
+| `youtube` | the YouTube playability check | none; another exit may pass |
+| `check` | another mandatory check, built in or the operator's own | the custom checks in the web UI |
+
+The mark goes away when a rotation promotes an exit that passes every gate. Each daily rotation tries that, and so do the live checks for an exit that keeps failing a canary, a mandatory check, or YouTube. To try at once, change the setting first if one applies, and then start a rotation:
+
+```bash
+sudo systemctl start proteus-rotate-slot@proton-1.service
+sudo journalctl -u proteus-rotate-slot@proton-1.service | tail
+```
+
+When that rotation ends without a passing candidate, the provisional exit stays in service and keeps its mark. A slot with no exit at all has no `.state` file in `/etc/proteus/state/`. The same command retries it, but under the strict rules, because only the installer asks for the fallback. To use the fallback for an empty slot by hand, run `sudo PROTEUS_INITIAL_MINT=1 /etc/proteus/bin/rotate-slot.sh proton-1`.
+
+## Drain, probation, and return
+
+A rotation drains its slot before the promotion. The dispatcher gives the slot no new clients, moves its clients to a slot that fails no check, and moves them back once the new exit is verified. `architecture.md`, "Drain, probation, and return during a rotation", explains the design. This section lists the files and the journal lines to check, the knobs, the manual override, and the steps for rollout and rollback.
+
+### Files
+
+| File | Writer | Contents |
+|---|---|---|
+| `/run/proteus/drain/proton-N.marker` | the rotation unit | the phase (`draining` or `probation`), the outcome, the deadline, and whether moved hosts return |
+| `/run/proteus/drain/proton-N.done` | dispatcher | the `ID` of the marker it closes, and `RESULT=verified` or `RESULT=expired` |
+| `/run/proteus/drain-ledger.json` | dispatcher | the client addresses waiting to move back, each with its home mark (mode 0600) |
+| `/run/proteus-slot-health/.exit-epoch.proton-N` | `rotate-slot.sh` | `EPOCH=`, the second at which the current exit took over |
+| `/run/proteus-slot-health/.checks-enabled` | `slot-warmup.sh` | `PLAYABILITY=on\|off` and `LIVECHECK=on\|off` |
+| `/run/proteus-slot-health/.probation-pl.proton-N` | `slot-warmup.sh` | the marker `ID`, the number of quick playability fetches spent on it, and the time of the last one |
+
+All of them live in `/run`, so a reboot clears them and leaves every slot live.
+
+```bash
+# Markers and the .done files that close them
+sudo grep -H . /run/proteus/drain/*.marker /run/proteus/drain/*.done 2>/dev/null
+# Hosts waiting to move back
+sudo cat /run/proteus/drain-ledger.json; echo
+```
+
+A slot is excluded (draining or in probation) when its marker says `PHASE=draining` or `PHASE=probation`, the current time is before `DEADLINE`, and no `.done` carries the marker's `ID`. A marker whose `ID` matches its `.done` is finished and stays until the next rotation overwrites it.
+
+### Journal lines
+
+A rotation with another slot to move to logs these lines in order. The rotation unit's lines are in `journalctl -u proteus-rotate-slot@proton-N`, and the dispatcher's in `journalctl -u proteus-dispatcher`.
+
+1. `drain: proton-N draining (id=<ID> trigger=<trigger>); new clients go elsewhere` (rotation unit).
+2. `janitor: moved N map entries off excluded slot(s) proton-N` (dispatcher, within seconds). The count covers destination entries and pins together, and the addresses are logged only at DEBUG.
+3. `drain: waiting Ns for clients to leave proton-N before the promotion` (rotation unit), only when the run reached the promotion less than `PROTEUS_DRAIN_SETTLE_S` after the drain began.
+4. `drain: proton-N on probation until the dispatcher verifies the new exit` (rotation unit).
+5. `proton-N verified Ns after promoted; new clients resume` (dispatcher). After a run that kept the old exit, the line reads `after all-fail` instead of `after promoted`, and after a run that was stopped or failed part-way, it reads `after killed`.
+6. `janitor: returned N host(s) to proton-N` (dispatcher), when a moved host still had a pin elsewhere.
+
+When line 2 never appears, either the slot had no map entries to move, or no other slot was a good target as `architecture.md` defines it under "The sweep". In the second case, the slot's clients stayed on it until the promotion. The other lines that matter are these:
+
+- `proton-N probation expired after Ns after <outcome>, still missing: <checks>; new clients may use it again, and its former hosts stay where they are` (dispatcher, WARN). The exit did not pass within `PROTEUS_PROBATION_MAX_S`. The missing checks are named as `warm`, `score`, `play`, or `cf`, as in `architecture.md`.
+- `proton-N drain expired while its rotation was still marked running; new clients may use it again` (dispatcher, WARN). The marker stayed draining past its deadline, which happens when the rotation was killed and neither the EXIT trap nor `ExecStopPost` ran.
+- `drain: proton-N stopped while draining; probation as killed` (rotation unit, from `ExecStopPost`). A SIGKILL ended the run. `ExecStopPost` finishes only a marker whose `ID` is the unit's `INVOCATION_ID`, so a marker written by a manual run outside systemd is left to that run's EXIT trap or to its deadline.
+- `WARN: could not start the drain for proton-N; rotating without it`, `WARN: could not record the drain outcome for proton-N; it expires at its deadline`, and `WARN: could not put proton-N on probation; the trap records it as killed` (rotation unit). A write to `/run/proteus/drain` failed. The rotation itself goes on.
+- `could not write proton-N.done (...); will retry` and `could not write the drain ledger (...)` (dispatcher). The deadline still ends the exclusion, and the ledger rows stay in memory until the next write succeeds.
+- `drain view failed; picking from every slot` (dispatcher, at most once a minute). The filter for new clients failed, and dispatch goes on without it.
+- `proton-N playability skipped: rotation in progress`, `proton-N playability discarded: exit changed during the run`, and `proton-N tier-2 rotation not triggered: a rotation is running` (`journalctl -t slot-warmup`). These are expected during a rotation.
+- `proton-N playability cooldown shortened to 600s: the promoted exit never verified` (`journalctl -t slot-warmup`). The new exit failed playability twice in a row in probation, so the slot rotates again without waiting the full hour.
+
+### Knobs
+
+The knobs below go in `/etc/proteus/proteus-local.env`, edited by hand; the web UI does not set them. `rotate-slot.sh` reads them when a rotation starts, and `drainlib.sh --finish` loads the same file, so a change applies from the next rotation and needs no dispatcher restart. A marker that is already written keeps its deadline and its `RETURN` value.
+
+| Knob | Default | Effect |
+|---|---|---|
+| `PROTEUS_DRAIN` | `on` | `off` writes no marker, so the rotation behaves as it did before the drain existed. The exit epoch is still written. |
+| `PROTEUS_DRAIN_RETURN` | `on` | `off` records no host in the ledger: hosts are moved off the slot but not back, and the verified slot fills up again through the least-loaded rule of `pick_distributed`. |
+| `PROTEUS_DRAIN_SETTLE_S` | `30` | The earliest promotion, in seconds after the drain began. |
+| `PROTEUS_DRAIN_MAX_S` | `2820` | The deadline of a draining marker, in seconds after the drain began. |
+| `PROTEUS_PROBATION_MAX_S` | `1800` | The deadline of a probation, in seconds after the promotion, or after the end of a run that kept the old exit. |
+| `PROTEUS_PLAYABILITY_PROBATION_RETRY` | `600` | How long a promoted exit in probation stays in place, in seconds, before two playability failures in a row may rotate its slot. After that time they may do so although the one-hour cooldown is still running. `0` removes the wait and keeps the one-hour cooldown (`PROTEUS_PLAYABILITY_ROT_COOLDOWN`) for this case too. `slot-warmup.sh` reads it on every pass, so a change applies within seconds. |
+
+Keep `PROTEUS_DRAIN_MAX_S` above the unit's start timeout of 2700 s. With a smaller value, the marker of a long rotation expires while the run is still going, and the end of the run then writes no probation. Keep both deadlines at or below 3600 s, because the dispatcher treats a marker whose deadline is more than an hour away as corrupt and ignores it. The other limits (the 20 s warm time, the two latency samples, the three quick fetches 60 s apart, and the 256 ledger rows) are constants in `dispatcher_logic.py`, `dispatcher.py`, and `slot-warmup.sh`.
+
+### Manual override
+
+To end a drain or a probation at once and let new clients use the slot again, remove its marker:
+
+```bash
+sudo rm /run/proteus/drain/proton-N.marker
+```
+
+The dispatcher sees the change within a second. Its next drain step drops the slot's ledger rows, so hosts already moved stay where they are. If the rotation is still running, its end finds no marker and writes none, so the slot stays live for the rest of that run, and the promotion still breaks the connections on the slot. To run rotations without the drain for a while, set `PROTEUS_DRAIN=off` instead.
+
+### Rollout and rollback
+
+A new installation includes the drain, so it needs no extra step. To add the drain by hand to a box that already runs the previous release, copy the files from `etc/proteus/bin/` and `etc/systemd/system/` of the repository to the same paths on the box, in this order:
+
+1. `dispatcher_logic.py` and `dispatcher.py`, then `sudo systemctl restart proteus-dispatcher`. With no markers it behaves as before.
+2. `drainlib.sh` (mode 0755, because `ExecStopPost` runs it directly) and `slot-warmup.sh`, which the next warmup pass picks up.
+3. The unit file `proteus-rotate-slot@.service`, then `sudo systemctl daemon-reload`, and then `rotate-slot.sh`, the only writer of markers.
+4. Start one rotation by hand (see "Force a rotation now") and look for `moved N map entries`, `verified Ns after promoted`, and `returned N host(s)` in the journals.
+
+To turn the drain off, add `PROTEUS_DRAIN=off` to `/etc/proteus/proteus-local.env` and run `sudo rm -f /run/proteus/drain/*.marker`. Both steps are safe at any time: the first stops new markers, and the second makes every slot live within a second. To remove the code as well, restore the previous files in the reverse order (`rotate-slot.sh` first, the dispatcher last, with a restart). The files left in `/run` are ignored by the old code and disappear at the next reboot.
 
 ## Diagnose a DNS failure
 

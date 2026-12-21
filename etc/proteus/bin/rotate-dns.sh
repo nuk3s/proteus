@@ -27,6 +27,8 @@ STATE_DIR="${PROTEUS_STATE_DIR:-/etc/proteus/state}"
 # shellcheck source=/dev/null
 . "$BIN"/history.sh
 SLOT="${PROTEUS_DNS_INSTANCE:-dns-6}"
+# The reason shown in the history: the installer sets PROTEUS_INITIAL_MINT.
+TRIGGER=dns-latency; [[ "${PROTEUS_INITIAL_MINT:-0}" == 1 ]] && TRIGGER=install
 DNS_IDX="${PROTEUS_DNS_INDEX:-6}"
 STATE_MARK="$STATE_DIR/${SLOT}-rotate.last"
 COOLDOWN="${PROTEUS_DNS_ROTATE_COOLDOWN:-3600}"
@@ -53,7 +55,20 @@ OLD_LOGICAL=$(grep -s '^LOGICAL_NAME=' "$STATE_DIR/$SLOT.meta" | cut -d= -f2- ||
 OLD_CONF=$(awk -F= '/^WG_CONF=/ {print $2; exit}' "$STATE_DIR/$SLOT.state" 2>/dev/null || true)
 [[ -n "$OLD_CONF" ]] && OLD_CONF=$(readlink -f -- "$OLD_CONF" 2>/dev/null || true)
 
-if ! "$BIN"/proton-mint --slot $SLOT --out-dir $AUTO_DIR >/dev/null; then
+# The mint draws from the nearest city's servers, Ultra first, and there may
+# be only a few of those, so keep it from handing back the current server.
+mint_args=(--slot "$SLOT" --out-dir "$AUTO_DIR")
+OLD_EP=""
+[[ -n "$OLD_CONF" ]] && OLD_EP=$(awk -F'[ =:]+' '/^Endpoint/ {print $2; exit}' "$OLD_CONF" 2>/dev/null || true)
+[[ -n "$OLD_EP" ]] && mint_args+=(--exclude-endpoints "$OLD_EP")
+[[ "${PROTEUS_PROTON_COUNTRY:-}" =~ ^[A-Za-z]{2}$ ]] && mint_args+=(--country "$PROTEUS_PROTON_COUNTRY")
+
+# The firewall lets only the addresses in @proton_api through to the Proton API,
+# and that set is empty for a while after a boot (same call as rotate-slot.sh).
+systemctl start proteus-proton-api-whitelist.service \
+    || log "WARN: proton-api-whitelist service failed; continuing with the cached set"
+
+if ! "$BIN"/proton-mint "${mint_args[@]}" >/dev/null; then
     log "ERR: mint failed"
     exit 1
 fi
@@ -119,7 +134,7 @@ fi
 # dot-sourced as root by repopulate-wg-peers.sh/vpnns-down.sh). Strip control
 # chars as defense in depth.
 if (( ROLLED_BACK )); then
-    history_append "$SLOT" "${OLD_LOGICAL:-?}" "${OLD_LOGICAL:-?}" "dns-latency" "all-fail" "1"
+    history_append "$SLOT" "${OLD_LOGICAL:-?}" "${OLD_LOGICAL:-?}" "$TRIGGER" "all-fail" "1"
 else
     NEW_LOGICAL=$(sed -n 's/^# logical=//p' "$new_conf" | head -n1)
     new_country=$(sed -n 's/^# exit_country=//p' "$new_conf" | head -n1)
@@ -133,7 +148,7 @@ else
     } > "$meta"
     chgrp proteus-ui "$meta" 2>/dev/null || true
     chmod 640 "$meta" 2>/dev/null || true
-    history_append "$SLOT" "${OLD_LOGICAL:-?}" "${logical_clean:-?}" "dns-latency" "promoted" "1"
+    history_append "$SLOT" "${OLD_LOGICAL:-?}" "${logical_clean:-?}" "$TRIGGER" "promoted" "1"
 fi
 
 "$BIN"/repopulate-wg-peers.sh

@@ -1,5 +1,5 @@
 [Unit]
-Description=Periodic dns-6 latency check
+Description=Periodic DNS tunnel latency check
 
 [Timer]
 OnBootSec=5min

@@ -51,15 +51,104 @@ check_no_conflict() {
     _pass "no conflicting netns / ip rules"
 }
 
-check_ssh_source() {
-    local src
-    src=$(ss -tnp 2>/dev/null | awk '/:22 /{split($4,a,":"); split($5,b,":"); print b[1]; exit}')
-    [[ -z "$src" ]] && { _warn "no active SSH session detected — can't verify lockout safety"; return 2; }
-    if ip_in_cidr "$src" "$MGMT_CIDR"; then
-        _pass "live SSH source $src is inside MGMT_CIDR (kept by input ruleset)"
-    else
-        _fail "live SSH source $src is NOT covered by the rendered input rules — applying nft would lock you out. Widen MGMT_CIDR or add an ssh-mgmt exception."
+# _ssh_connection: the SSH_CONNECTION value of the session this script runs in
+# ("<client address> <port> <server address> <port>"), or nothing. sudo drops the
+# variable, so the parent processes are asked when it is not set.
+_ssh_connection() {
+    local pid=$$ found n
+    if [[ -n "${SSH_CONNECTION:-}" ]]; then printf '%s' "$SSH_CONNECTION"; return 0; fi
+    for (( n=0; n<20; n++ )); do
+        [[ "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 )) || return 0
+        found=$( { tr '\0' '\n' < "/proc/$pid/environ" | sed -n 's/^SSH_CONNECTION=//p' | head -n1; } 2>/dev/null ) || true
+        if [[ -n "$found" ]]; then printf '%s' "$found"; return 0; fi
+        pid=$(awk '/^PPid:/ {print $2}' "/proc/$pid/status" 2>/dev/null) || return 0
+    done
+}
+
+# _ssh_addr <address>: without brackets and interface scope. An IPv4-mapped
+# address (::ffff:192.0.2.1) is IPv4.
+_ssh_addr() {
+    local a=${1#[}
+    a=${a%]}; a=${a%%%*}
+    [[ "$a" == ::ffff:*.*.*.* ]] && a=${a#::ffff:}
+    printf '%s' "$a"
+}
+
+# _ssh_cut_reason <source> <local address> <local port> <MGMT_IFACE addresses>:
+# why the new ruleset would cut this session and what to change, or nothing when
+# it keeps it. This mirrors the "ssh-mgmt" rule: port 22, IPv4, any RFC 1918
+# source, on MGMT_IFACE. MGMT_CIDR decides only when that interface's addresses
+# could not be read.
+_ssh_cut_reason() {
+    local src=$1 dst=$2 port=$3 mgmt=$4 block private=0
+    local use="the IPv4 address of $MGMT_IFACE${mgmt:+ (${mgmt%% *})}"
+    [[ "$src" == 127.* || "$src" == ::1 ]] && return 0
+    if [[ "$src" == *:* ]]; then
+        echo "it uses IPv6, which the installer turns off. Connect to $use instead"; return 0
     fi
+    if [[ "$port" != 22 ]]; then
+        echo "sshd serves it on port $port, and the ruleset opens only port 22. Add 'Port 22' to the sshd configuration, restart sshd, and connect to port 22"; return 0
+    fi
+    for block in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16; do
+        ip_in_cidr "$src" "$block" && private=1
+    done
+    if (( ! private )); then
+        echo "its source is not a private (RFC 1918) address, and the ruleset accepts SSH from no other. Connect from the management network or use the console"; return 0
+    fi
+    [[ " $mgmt " == *" $dst "* ]] || { [[ -z "$mgmt" ]] && ip_in_cidr "$src" "$MGMT_CIDR"; } \
+        || echo "it arrives on $dst, which is not an address of $MGMT_IFACE. Connect to $use, or correct MGMT_IFACE in proteus.conf"
+}
+
+check_ssh_source() {
+    local ports mgmt own own_key="" listed="" l laddr lport src sport dst reason kept="" own_cut="" others=() x
+    own=$(_ssh_connection) || true
+    # sshd's ports: its own listeners, and the port that serves this session,
+    # which covers a socket-activated sshd whose listener belongs to systemd.
+    ports=" $(ss -tlnp 2>/dev/null | awk '/sshd/ {n = split($4, a, ":"); printf "%s ", a[n]}') "
+    if [[ -n "$own" ]]; then
+        read -r src sport dst lport <<<"$own"
+        own_key="$(_ssh_addr "$src")|$sport"
+        ports="$ports$lport "
+    fi
+    [[ "$ports" =~ [0-9] ]] || ports=" 22 "
+    mgmt=$(ip -o -4 addr show "$MGMT_IFACE" 2>/dev/null | awk '{split($4, a, "/"); printf "%s ", a[1]}') || true
+    mgmt=${mgmt% }
+    # One line per session on those ports: source, source port, local address, local port.
+    while read -r l x; do
+        lport=${l##*:}; laddr=$(_ssh_addr "${l%:*}")
+        [[ "$ports" == *" $lport "* ]] || continue
+        listed+="$(_ssh_addr "${x%:*}") ${x##*:} $laddr $lport"$'\n'
+    done < <(ss -tnp 2>/dev/null | awk '$1 == "ESTAB" {print $4, $5}')
+    if [[ -z "$listed" && -n "$own" ]]; then
+        listed="${own_key%|*} ${own_key#*|} $(_ssh_addr "$dst") $lport"$'\n'
+    fi
+    [[ -n "$listed" ]] || { _warn "no active SSH session detected, so lockout safety is unverified"; return 2; }
+    # A value that matches no live session is stale (tmux keeps the one it was
+    # started with), so it says nothing about the current session.
+    [[ -n "$own_key" && $'\n'"$listed" == *$'\n'"${own_key%|*} ${own_key#*|} "* ]] || own_key=""
+    while read -r src sport dst lport; do
+        [[ -n "$src" ]] || continue
+        reason=$(_ssh_cut_reason "$src" "$dst" "$lport" "$mgmt")
+        if [[ -z "$reason" ]]; then
+            [[ " $kept " == *" $src "* ]] || kept="$kept${kept:+ }$src"
+        elif [[ "$src|$sport" == "$own_key" ]]; then
+            own_cut="this SSH session from $src would be cut: $reason."
+        else
+            others+=("the SSH session from $src would be cut: $reason.")
+        fi
+    done <<<"$listed"
+    if [[ -n "$own_cut" || ( -z "$own_key" && ${#others[@]} -gt 0 ) ]]; then
+        [[ -z "$own_cut" ]] || _fail "$own_cut"
+        for x in "${others[@]}"; do
+            if [[ -n "$own_key" ]]; then _warn "$x"; else _fail "$x"; fi
+        done
+        return 1
+    fi
+    if (( ${#others[@]} > 0 )); then
+        for x in "${others[@]}"; do _warn "$x"; done
+        return 2
+    fi
+    _pass "live SSH from $kept is kept by the input ruleset"
 }
 
 check_client_traffic() {   # network; not unit-tested
@@ -82,6 +171,35 @@ check_upstream() {         # network; not unit-tested
         || _warn "cannot resolve vpn-api.proton.me — check upstream DNS/reachability before bootstrap"
 }
 
+# A 25 MB download over the bare line, before any tunnel exists. Every exit has to
+# reach STREAMING_MIN_MBPS through that line, so a line that is not clearly
+# faster would make rotation reject every exit. The time cap may cut the
+# download short, and the bytes received by then still give a rate.
+LINE_SPEED_URL="https://speed.cloudflare.com/__down?bytes=26214400"
+check_line_speed() {       # network; the tests stub curl
+    LINE_SPEED_SKIPPED=0
+    command -v curl >/dev/null 2>&1 || {
+        LINE_SPEED_SKIPPED=1   # the caller can try again once the dependencies are in
+        _warn "line speed check skipped: curl is not installed yet"; return 2; }
+    local out code size secs mbps fits
+    out=$(curl -s -o /dev/null --connect-timeout 5 --max-time 15 \
+          -w '%{http_code} %{size_download} %{time_total}' "$LINE_SPEED_URL" 2>/dev/null) || true
+    read -r code size secs <<<"$out" || true
+    mbps=$(awk -v c="${code:-0}" -v s="${size:-0}" -v t="${secs:-0}" \
+        'BEGIN { if (c == 200 && s >= 100000 && t > 0) printf "%.1f", s * 8 / (t * 1000000) }')
+    [[ -n "$mbps" ]] || {
+        _warn "line speed check skipped: the test download from speed.cloudflare.com gave no measurable rate (the ruleset of an earlier install blocks it)"; return 2; }
+    if awk -v m="$mbps" -v min="$STREAMING_MIN_MBPS" 'BEGIN { exit !(m >= 1.3 * min) }'; then
+        _pass "line speed about $mbps Mbps (each exit must reach $STREAMING_MIN_MBPS Mbps)"; return 0
+    fi
+    fits=$(awk -v m="$mbps" 'BEGIN { v = int(m / 2); print (v < 1 ? 1 : v) }')
+    if (( fits < STREAMING_MIN_MBPS )); then
+        _warn "line speed about $mbps Mbps, but each exit must reach $STREAMING_MIN_MBPS Mbps through this line, so most exits would be rejected. Set STREAMING_MIN_MBPS=$fits in install/proteus.conf."
+    else
+        _warn "line speed about $mbps Mbps. STREAMING_MIN_MBPS is already at $STREAMING_MIN_MBPS, and exits may still be rejected as too slow."
+    fi
+}
+
 check_return_path() {      # post-apply; network — the asymmetric mgmt->VLAN SSH scar
     local first
     first=$(nft list chain inet filter forward 2>/dev/null \
@@ -101,6 +219,7 @@ doctor_pre() {
     done
     check_client_traffic || true
     check_upstream || true
+    check_line_speed || true
     return $rc
 }
 

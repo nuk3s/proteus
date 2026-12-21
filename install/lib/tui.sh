@@ -30,6 +30,14 @@ COLS() { local c; c=$(tput cols 2>/dev/null || echo 80); (( c > 100 )) && c=100;
 # glyphs because tr is byte-oriented, so build the run by hand.
 _rep() { local s=$1 n=$2 out=''; while (( n-- > 0 )); do out+="$s"; done; printf '%s' "$out"; }
 
+# _len <text>: its length in characters. ${#text} counts bytes in a C or POSIX
+# locale, so count the bytes and leave out the UTF-8 continuation bytes.
+_len() {
+    local LC_ALL=C s=$1
+    s=${s//[$'\x80'-$'\xbf']/}
+    printf '%s' "${#s}"
+}
+
 # --- banner -------------------------------------------------------------------
 # The slant figlet of "Proteus", printed with a top-to-bottom color gradient.
 proteus_banner() {
@@ -59,7 +67,7 @@ hr() {   # faint full-width rule
 rule_title() {  # ── title ──────────────
     local t=$1 w; w=$(COLS)
     local left="── "
-    local used=$(( ${#t} + ${#left} + 1 ))
+    local used=$(( $(_len "$t") + $(_len "$left") + 1 ))
     (( used < w )) || used=$(( w - 1 ))
     printf '%s%s%s%s %s ' "$SEA" "$left" "$RESET$BOLD$SNOW" "$t" "$SEA"
     printf '%s%s\n' "$(_rep '─' "$(( w - used - 1 ))")" "$RESET"
@@ -71,14 +79,14 @@ box() {
     local w; w=$(COLS); (( w > 78 )) && w=78
     local inner=$(( w - 4 ))
     printf '%s┌─%s %s%s%s ' "$SEA" "$RESET" "$BOLD$AQUA" "$title" "$RESET"
-    local pad=$(( inner - ${#title} - 1 ))
+    local pad=$(( inner - $(_len "$(sed 's/\x1b\[[0-9;]*m//g' <<<"$title")") - 1 ))
     (( pad < 0 )) && pad=0
     printf '%s%s┐%s\n' "$SEA" "$(_rep '─' "$pad")" "$RESET"
     local line
     for line in "$@"; do
         # strip ANSI for width math
         local plain; plain=$(sed 's/\x1b\[[0-9;]*m//g' <<<"$line")
-        local lpad=$(( inner - ${#plain} )); (( lpad < 0 )) && lpad=0
+        local lpad=$(( inner - $(_len "$plain") )); (( lpad < 0 )) && lpad=0
         printf '%s│%s %b%*s %s│%s\n' "$SEA" "$RESET" "$line" "$lpad" '' "$SEA" "$RESET"
     done
     printf '%s└%s┘%s\n' "$SEA" "$(_rep '─' "$(( inner + 2 ))")" "$RESET"
