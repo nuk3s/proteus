@@ -11,9 +11,9 @@
 #   1. Mint a new WG config via proton-mint. NOTE: since 2026-08, each slot owns
 #      a PERSISTENT per-slot WG key (proton-mint reuses it); a "mint" now only
 #      rotates the SERVER, not the key. See gotchas.md "Per-slot persistent WG
-#      keys". Caveat: staging (step 2) briefly runs this slot's key on a 2nd
-#      server alongside the live one, so the slot self-collides for the ~30s
-#      staging window — only this rotating slot, and MAX_ATTEMPTS absorbs it.
+#      keys". The candidate is tested with the gateway's spare staging key
+#      (see STAGING_KEY), because the live tunnel loses traffic while the slot's
+#      own key is also in use on a second server.
 #   2. Stage it in a parallel namespace ($slot-s) at index +100.
 #   3. Verify handshake + basic TLS egress in the staging namespace.
 #   4. Run reputation-probe.sh inside the staging ns.
@@ -193,6 +193,7 @@ systemctl start proteus-proton-api-whitelist.service || {
 
 cleanup_staging() {
     "$BIN"/vpnns-down.sh "$STAGE_NAME" >/dev/null 2>&1 || true
+    rm -f "$AUTO_DIR/$SLOT"-*.conf.staging
 }
 # The EXIT trap's half of the drain: whatever ended the run, the slot goes on
 # probation. After a promotion the marker is no longer draining, so this is a
@@ -336,15 +337,32 @@ nohs_prune() {
     fi
 }
 
-# agent_present <netns> <conf>: present this slot's certificate to Proton's
-# local agent from inside <netns> and print the agent's one-line answer. The
-# exit status is proton-agent's: 0 connected, 1 jailed, anything else an error
-# that says nothing about the server. The domain is third-party data from the
-# conf header, so it keeps only the characters a host name can have.
+# Candidates are tested with one spare key that the whole gateway shares
+# (keys/staging.ed25519). While a key is in use on two servers at once, the live
+# tunnel stops passing traffic at intervals: on one gateway, 27 to 30% of a
+# slot's health checks failed while it rotated, and about 1% at other times. The
+# spare key serves one rotation at a time. A rotation that finds it taken, and a
+# slot with no live tunnel to protect, use the slot's own key.
+STAGING_KEY=""
+if [[ "${PROTEUS_STAGING_KEY:-on}" == on && -e "$STATE_DIR/$SLOT.state" ]]; then
+    mkdir -p "$RUN_DIR" 2>/dev/null || true
+    if { exec 8>"$RUN_DIR/staging-key.lock"; } 2>/dev/null && flock -n 8; then
+        STAGING_KEY=staging
+    else
+        log "the staging key is in use by another rotation; testing with the slot's own key"
+    fi
+fi
+
+# agent_present <netns> <conf> [<key>]: present the certificate of <key> (this
+# slot's by default) to Proton's local agent from inside <netns> and print the
+# agent's one-line answer. The exit status is proton-agent's: 0 connected, 1
+# jailed, anything else an error that says nothing about the server. The domain
+# is third-party data from the conf header, so it keeps only the characters a
+# host name can have.
 agent_present() {
-    local ns=$1 conf=$2 dom
+    local ns=$1 conf=$2 key=${3:-$SLOT} dom
     dom=$(sed -n 's/^# physical_domain=//p' "$conf" 2>/dev/null | head -n1 | tr -cd 'A-Za-z0-9.-')
-    ip netns exec "$ns" timeout "$AGENT_TIMEOUT_S" "$BIN"/proton-agent --slot "$SLOT" \
+    ip netns exec "$ns" timeout "$AGENT_TIMEOUT_S" "$BIN"/proton-agent --slot "$key" \
         ${dom:+--domain "$dom"} 2>&1
 }
 
@@ -383,7 +401,7 @@ own_and_sibling_endpoints() {
 # Returns 0 promotable, 10 transient (no verdict), 11 reputation FAIL,
 # 12 throughput reject. Staging is torn down on every non-zero return.
 try_candidate() {
-    local conf=$1 state sibling sibling_ep own_ep i hs age trace rc verdict tput
+    local conf=$1 stage_conf=$1 stage_key=$SLOT state sibling sibling_ep own_ep i hs age trace rc verdict tput
     cand_tput=""
     new_endpoint=$(awk -F'[ =:]+' '/^Endpoint = / {print $2; exit}' "$conf")
     new_logical=$(sed -n 's/^# logical=//p' "$conf" | head -n1 | tr -d '\000-\037')
@@ -410,7 +428,11 @@ try_candidate() {
             return 10
         fi
     done
-    if ! "$BIN"/vpnns-up.sh "$STAGE_NAME" "$conf" "$STAGE_IDX"; then
+    # proton-mint writes this one only when the staging key is usable.
+    if [[ -n "$STAGING_KEY" && -r "$conf.staging" ]]; then
+        stage_conf="$conf.staging"; stage_key=$STAGING_KEY
+    fi
+    if ! "$BIN"/vpnns-up.sh "$STAGE_NAME" "$stage_conf" "$STAGE_IDX"; then
         # vpnns-up brings wg0 up before the later steps that can fail, so a
         # partial bring-up would strand this slot's persistent key on a second
         # server for the rest of the rotation. Tear it down before retrying.
@@ -439,7 +461,7 @@ try_candidate() {
     # Exit status 1 counts as a jail only together with a jail answer: a crash
     # that exits 1 must not put a healthy server on the shared skip list.
     local agent_out agent_rc=0
-    agent_out=$(agent_present "$STAGE_NS" "$conf") || agent_rc=$?
+    agent_out=$(agent_present "$STAGE_NS" "$conf" "$stage_key") || agent_rc=$?
     agent_out=$(printf '%s' "$agent_out" | head -n1 | tr -d '\000-\037')
     if (( agent_rc == 1 )) && [[ "$agent_out" =~ ^state=(hard-)?jailed( |$) ]]; then
         log "agent: $agent_out — discarding"
@@ -598,6 +620,7 @@ while (( verdict_attempts < MAX_ATTEMPTS && total < MAX_TOTAL_ATTEMPTS && SECOND
             --reuse-min-s "$MINT_REUSE_MIN_S" \
             --quarantine-min-exits "$CF_QUARANTINE_MIN_EXITS" \
             --canaries-file "$CANARIES_FILE" --cf-tier "$CF_TIER" \
+            ${STAGING_KEY:+--staging-key "$STAGING_KEY"} \
             ${MINT_COUNTRY:+--country "$MINT_COUNTRY"} \
             ${sibling_eps:+--exclude-endpoints "$sibling_eps"} \
             ${skip_eps:+--skip-endpoints "$skip_eps"}); then
@@ -609,6 +632,12 @@ while (( verdict_attempts < MAX_ATTEMPTS && total < MAX_TOTAL_ATTEMPTS && SECOND
         sleep "$RETRY_SLEEP"; continue
     fi
     log "minted: $new_conf"
+    if [[ -n "$STAGING_KEY" && ! -r "$new_conf.staging" ]]; then
+        # Not registered, for example because the account has no room for one
+        # more device. Asking again on every attempt would change nothing.
+        log "no staging key; this rotation tests with the slot's own key"
+        STAGING_KEY=""
+    fi
 
     rc=0; try_candidate "$new_conf" || rc=$?
     case "$rc" in
@@ -686,9 +715,10 @@ fi
 
 # Show the promoted tunnel the certificate again. vpnns-up.sh has already put
 # the slot back in service, so client traffic may pass during the second or two
-# that this takes. Staging presented the same key to the same server moments
-# ago. A failure here is logged, and slot-warmup presents the certificate again as
-# soon as the slot starts failing.
+# that this takes. With the staging key in use, this is the first time that the
+# slot's own key reaches this server, and an Ultra server forwards nothing until
+# it has seen the certificate. A failure here is logged, and slot-warmup presents
+# the certificate again as soon as the slot starts failing.
 if agent_out=$(agent_present "ns-$SLOT" "$good_conf"); then
     log "agent: $agent_out"
 else

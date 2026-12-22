@@ -9,7 +9,7 @@ This box must already be the client VLAN's default gateway — point the
 VLAN's gateway at the chosen `CLIENT_GW_IP` (the upstream router, for example
 a UniFi gateway, still runs DHCP for the VLAN; the installer does not touch DHCP).
 
-The Proton account needs a paid Proton VPN plan with `SLOT_COUNT` + 1 free
+The Proton account needs a paid Proton VPN plan with `SLOT_COUNT` + 2 free
 connections: one for each rotating slot and one for the DNS tunnel.
 
 ## Steps
@@ -70,13 +70,13 @@ The fit check asks Proton what the account and `PROTON_COUNTRY` offer, before
 any key is registered. It stops the install when the account is a free one, or
 when the country has no usable server. It warns when the country has fewer
 servers than `SLOT_COUNT` + 1, or when the plan allows fewer connections than
-that. After a stop, the confirmed ruleset stays in place, and it loads again at every boot. Upgrade the plan or
-edit `install/proteus.conf`, then run `sudo ./install/install.sh --confirm`
-again. It finds no revert timer to cancel, takes over `PROTON_COUNTRY`,
-`STREAMING_MIN_MBPS`, and `SLOT_COUNT` from the edited file, and goes on. A
-change to any other setting needs a full run without `--confirm` first. A value
-for the country or the speed that was set in the web UI still wins over
-`proteus.conf`.
+`SLOT_COUNT` + 2. After a stop, the confirmed ruleset stays in place, and it
+loads again at every boot. Upgrade the plan or edit `install/proteus.conf`,
+then run `sudo ./install/install.sh --confirm` again. It finds no revert timer
+to cancel, takes over `PROTON_COUNTRY`, `STREAMING_MIN_MBPS`, and `SLOT_COUNT`
+from the edited file, and goes on. A change to any other setting needs a full
+run without `--confirm` first. A value for the country or the speed that was
+set in the web UI still wins over `proteus.conf`.
 
 Initial mint runs the full rotation pipeline for every slot plus the DNS
 tunnel, so `--confirm` takes a couple of minutes per slot, or up to 25 minutes

@@ -310,7 +310,7 @@ def test_fit_prints_the_facts_and_registers_nothing(pm, capsys):
     Api.logicals = [logical("10.1.0.1"), logical("10.1.0.2", flagged=False), logical("10.9.0.1", country="US")]
     rc, facts = fit(pm, capsys)
     assert rc == 0
-    assert facts == {"tier": "2", "max_connections": "10", "tunnels": "3", "country": "CH",
+    assert facts == {"tier": "2", "max_connections": "10", "tunnels": "4", "country": "CH",
                      "servers": "2", "servers_streaming": "1", "cities": "Zurich"}
     assert Api.posts == [] and list(Path(pm.KEYS_DIR).iterdir()) == []
 
@@ -342,4 +342,44 @@ def test_fit_refreshes_a_saved_login_that_predates_an_upgrade(pm, capsys):
 def test_an_unknown_tier_is_not_reported_as_free(pm, capsys):
     Api.account_error, Api.cached_tier = True, None
     rc, facts = fit(pm, capsys)
-    assert rc == 2 and facts == {"tunnels": "3"}
+    assert rc == 2 and facts == {"tunnels": "4"}
+
+
+def staging_run(pm, tmp_path, monkeypatch, fail=False):
+    """write_staging_conf for one minted conf; returns the staging path and the
+    device names that were registered."""
+    import asyncio
+    names = []
+
+    async def register(session, kh, device_name, netshield):
+        names.append(device_name)
+        if fail:
+            raise RuntimeError("HTTP 422 device limit")
+        return {"Mode": "persistent", "DeviceName": device_name, "SerialNumber": "9"}
+    monkeypatch.setattr(pm, "register_persistent", register)
+    monkeypatch.setattr(pm, "KeyHandler", type("KH", (), {
+        "__init__": lambda self, seed=None: setattr(self, "seed", seed or b"s" * 32),
+        "ed25519_sk_str": property(lambda self: base64.b64encode(self.seed).decode()),
+        "x25519_sk_str": property(lambda self: "X" + self.seed[:1].hex())}))
+    out = tmp_path / "proton-1-US_1.conf"
+    phys = types.SimpleNamespace(x25519_pk="PK", entry_ip="192.0.2.7")
+    a = argparse.Namespace(staging_key="staging", netshield=2)
+    for _ in range(2):
+        asyncio.run(pm.write_staging_conf(None, a, out, "# logical=US#1\n", phys))
+    return Path(f"{out}.staging"), names
+
+
+def test_the_staging_conf_has_its_own_key_and_registers_once(pm, tmp_path, monkeypatch):
+    path, names = staging_run(pm, tmp_path, monkeypatch)
+    text = path.read_text()
+    assert "PrivateKey = X73" in text and "192.0.2.7" in text and "# key=staging\n" in text
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert names == ["proteus-staging"], "the second mint reuses the key"
+    assert (Path(pm.KEYS_DIR) / "staging.ed25519").exists()
+
+
+def test_no_room_for_the_staging_key_leaves_no_file(pm, tmp_path, monkeypatch, capsys):
+    path, _names = staging_run(pm, tmp_path, monkeypatch, fail=True)
+    assert not path.exists()
+    assert not (Path(pm.KEYS_DIR) / "staging.ed25519").exists()
+    assert "slot's own key" in capsys.readouterr().err

@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/gateway-transparent%20L3-E0883C?style=flat-square&labelColor=1B1815">
   <img src="https://img.shields.io/badge/tunnels-Proton%20WireGuard-D7A55F?style=flat-square&labelColor=1B1815">
   <img src="https://img.shields.io/badge/OS-Debian%2013-7E7A46?style=flat-square&labelColor=1B1815">
-  <img src="https://img.shields.io/badge/tests-2884%20passing-7E8A4E?style=flat-square&labelColor=1B1815">
+  <img src="https://img.shields.io/badge/tests-2895%20passing-7E8A4E?style=flat-square&labelColor=1B1815">
   <img src="https://img.shields.io/badge/deps-bash%20%2B%20python3-8F8A7A?style=flat-square&labelColor=1B1815">
 </p>
 
@@ -178,7 +178,7 @@ Slot `N` uses fwmark `N`, routing table `100+N`, and transit `/30` `172.31.N.0/3
 - Two network interfaces: one for management, one facing the client VLAN.
 - An upstream router that keeps the client VLAN off the internet except through Proteus. Proteus protects only the traffic sent to it. If the router also has an address on the client VLAN (a router that runs DHCP there usually does), block forwarding from that VLAN to the internet on the router, and send no IPv6 router advertisements on that VLAN. Otherwise a device that picks the router as its gateway, or takes IPv6 from it, goes around Proteus. `gotchas.md` shows how to check both.
 - A paid Proton VPN plan. A free account is not enough, and the installer stops before it registers any key when it finds one. The one-time login prompts for 2FA; after that, minting is unattended.
-- Enough free connections on that plan. Proteus registers `SLOT_COUNT` + 1 devices with Proton, one for each rotating slot and one for the DNS tunnel, and each of them counts against the plan's limit of simultaneous connections. With the default of five slots that makes six.
+- Enough free connections on that plan. Proteus registers `SLOT_COUNT` + 2 devices with Proton: one for each rotating slot, one for the DNS tunnel, and one that tests new servers during a rotation. Each of them counts against the plan's limit of simultaneous connections. With the default of five slots that makes seven. Rotations still work when the plan has no room for the last one, but the exit being replaced then loses traffic while new servers are tested.
 - A line faster than the slowest exit Proteus should accept. An exit must reach `STREAMING_MIN_MBPS` (25 by default) through the line, so the preflight measures the line and names a lower value when the default does not fit. On a slow line, about half of the measured speed is a reasonable value.
 - About 3.6 GB of traffic a day for the regular speed probes. One 25 MB download runs every ten minutes, on one slot at a time, so the total does not depend on the number of slots. Rotations add about 50 MB for each candidate that reaches the speed test. `PROTEUS_THROUGHPUT_CHECK=off` in `/etc/proteus/proteus-local.env` stops the regular probes.
 - Root on the target. The wizard's `--demo` needs neither root nor an account.

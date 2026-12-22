@@ -125,7 +125,7 @@ sync_proton_settings() {
 # account, or a country without a usable server. A fault in the check itself is
 # a warning, because the mint that follows gives its own errors.
 proton_fit_check() {
-    local out rc=0 tier servers flagged cities countries limit need=$((SLOT_COUNT + 1)) fit
+    local out rc=0 tier servers flagged cities countries limit need=$((SLOT_COUNT + 1)) conns=$((SLOT_COUNT + 2)) fit
     local resume="Then resume with: sudo ./install/install.sh --confirm (the new ruleset is confirmed and stays in place)."
     out=$(timeout 300 "${PROTEUS_BIN:-/etc/proteus/bin}/proton-mint" --fit \
           --country "$PROTON_COUNTRY" --slots "$SLOT_COUNT") || rc=$?
@@ -149,8 +149,8 @@ proton_fit_check() {
         fit=$(( servers > 2 ? servers - 1 : 1 ))
         warn "$SLOT_COUNT slot(s) and the DNS tunnel need $need server addresses, and $PROTON_COUNTRY has $servers. Some slots will stay empty. Set SLOT_COUNT=$fit in install/proteus.conf, or choose another PROTON_COUNTRY."
     fi
-    if [[ "$limit" =~ ^[0-9]+$ ]] && (( limit < need )); then
-        warn "the Proton plan allows $limit connection(s) at a time, and this config opens $need. Lower SLOT_COUNT in install/proteus.conf, or some tunnels will not connect."
+    if [[ "$limit" =~ ^[0-9]+$ ]] && (( limit < conns )); then
+        warn "the Proton plan allows $limit connection(s) at a time, and this config opens up to $conns, one of them only while a rotation tests a server. Lower SLOT_COUNT in install/proteus.conf, or some tunnels will not connect."
     fi
 }
 

@@ -41,7 +41,7 @@ has() { grep -qF -- "$1" <<<"$OUT" && echo y || echo n; }
 facts() { printf '%s\n' "$@" > "$TMP/facts"; echo 0 > "$TMP/rc"; : > "$TMP/calls"; }
 
 echo "the fit check passes a paid account in a country with enough servers"
-facts tier=2 max_connections=10 tunnels=3 country=CH servers=40 servers_streaming=4 cities=Geneva,Zurich
+facts tier=2 max_connections=10 tunnels=4 country=CH servers=40 servers_streaming=4 cities=Geneva,Zurich
 phase proton_fit_check
 assert_eq "$RC" 0 "the install goes on"
 assert_eq "$(cat "$TMP/calls")" "--fit --country CH --slots 2" "it asks about the configured country and slots"
@@ -49,21 +49,21 @@ assert_eq "$(has WARN)" n "and warns about nothing"
 assert_eq "$(has '4 of them')" y "the facts are printed"
 
 echo "a free account stops the install before any key is registered"
-facts tier=0 max_connections=1 tunnels=3; echo 2 > "$TMP/rc"
+facts tier=0 max_connections=1 tunnels=4; echo 2 > "$TMP/rc"
 phase proton_fit_check
 assert_eq "$RC" 1 "stopped, although the server list could not be read"
 assert_eq "$(has 'paid Proton VPN plan')" y "it says what is needed"
 assert_eq "$(has 'install.sh --confirm')" y "and how to resume"
 
 echo "a country without a usable server stops the install"
-facts tier=2 tunnels=3 country=CH servers=0 servers_streaming=0 cities= countries=FR,US
+facts tier=2 tunnels=4 country=CH servers=0 servers_streaming=0 cities= countries=FR,US
 phase proton_fit_check
 assert_eq "$RC" 1 "stopped"
 assert_eq "$(has 'PROTON_COUNTRY')$(has 'FR,US')$(has 'install.sh --confirm')" yyy \
     "it names the setting, the alternatives, and the next command"
 
 echo "too few servers or connections only warn"
-facts tier=2 max_connections=2 tunnels=3 country=CH servers=2 servers_streaming=0 cities=Zurich
+facts tier=2 max_connections=2 tunnels=4 country=CH servers=2 servers_streaming=0 cities=Zurich
 phase proton_fit_check
 assert_eq "$RC" 0 "the install goes on"
 assert_eq "$(has 'SLOT_COUNT=1')" y "a SLOT_COUNT that fits is named"
@@ -75,7 +75,7 @@ for rc in 1 2 4; do
     phase proton_fit_check
     assert_eq "$RC $(has WARN)" "0 y" "proton-mint exit $rc"
 done
-facts tier=2 tunnels=3 servers=lots
+facts tier=2 tunnels=4 servers=lots
 phase proton_fit_check
 assert_eq "$RC $(has WARN)" "0 y" "unreadable facts"
 

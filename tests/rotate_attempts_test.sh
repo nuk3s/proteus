@@ -21,13 +21,14 @@ echo "$*" >> "$FIX/mint.log"
 # The drain phase at the moment of the mint: the marker must exist by then.
 awk -F= '$1=="PHASE" {print $2; exit}' "$PROTEUS_DRAIN_DIR/proton-1.marker" >> "$FIX/mint.phase" 2>/dev/null
 echo "${PROTEUS_PROTON_VERSION_CHECK_S:-unset}" >> "$FIX/mint.env"
-slot=""; out=""
+slot=""; out=""; skey=""
 while [ $# -gt 0 ]; do case "$1" in
-  --slot) slot=$2; shift 2;; --out-dir) out=$2; shift 2;; *) shift;; esac; done
+  --slot) slot=$2; shift 2;; --out-dir) out=$2; shift 2;; --staging-key) skey=$2; shift 2;; *) shift;; esac; done
 ep=$(head -n1 "$FIX/mint.queue"); sed -i '1d' "$FIX/mint.queue"
 [ -n "$ep" ] || exit 2
 f="$out/$slot-US-XX_${ep##*.}-$(date +%s%N).conf"
 printf '# logical=US-XX#%s\n# exit_country=US\n# physical_domain=x.invalid\n[Interface]\n[Peer]\nEndpoint = %s:51820\n' "${ep##*.}" "$ep" > "$f"
+[ -n "$skey" ] && [ ! -e "$FIX/no.staging" ] && { cat "$f"; echo "# key=$skey"; } > "$f.staging"
 echo "$f"
 EOF
 # vpnns-up: records the staged endpoint so curl can answer the egress probe with it.
@@ -39,6 +40,7 @@ EOF
 cat > "$TMP/bin/vpnns-up.sh" <<'EOF'
 #!/usr/bin/env bash
 echo "up $1" >> "$FIX/events.log"
+case "$2" in *.staging) k=$(sed -n "s/^# key=//p" "$2");; *) k=own;; esac; echo "$1 $k" >> "$FIX/keys.log"
 [ "$1" = proton-1 ] && [ -e "$FIX/up.fail" ] && exit 1
 awk '/^Endpoint/ {split($3,a,":"); print a[1]}' "$2" > "$FIX/current.exit"
 [ "$1" = proton-1 ] && date +%s > "$FIX/up.returned"
@@ -516,8 +518,8 @@ printf '10.0.0.4\n' > "$FIX/mint.queue"
 printf '0|4|4|PASS|discord.com=clean|youtube=clean\n' > "$FIX/probe.queue"
 run_rotation
 assert_eq "$RC" "0" "promoted"
-assert_eq "$(grep -cxF 'ns-proton-1-s --slot proton-1 --domain x.invalid' "$FIX/agent.log")" 1 \
-  "staging presents the slot's certificate with the server's domain"
+assert_eq "$(grep -cxF 'ns-proton-1-s --slot staging --domain x.invalid' "$FIX/agent.log")" 1 \
+  "staging presents the staging key's certificate with the server's domain"
 assert_eq "$(grep -cxF 'ns-proton-1 --slot proton-1 --domain x.invalid' "$FIX/agent.log")" 1 \
   "the live tunnel presents it after promotion"
 assert_eq "$(out_has 'agent: state=connected')" y "the answer is logged"
@@ -753,6 +755,31 @@ reset
 printf '10.0.0.4\n' > "$FIX/mint.queue"; printf '0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"
 run_rotation
 assert_eq "$(grep -c -- '--country' "$FIX/mint.log" || true)" 0 "with no setting, proton-mint keeps its own default"
+
+# --- the staging key ------------------------------------------------------------
+# The live tunnel loses traffic while its key is also in use on a second server,
+# so a candidate is tested with the gateway's spare key.
+one_pass() { reset; printf '10.0.0.4\n' > "$FIX/mint.queue"; printf '0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"; }
+keys() { tr '\n' ';' < "$FIX/keys.log"; }
+echo "staging key: the candidate is tested with it and promoted with the slot's own key"
+one_pass; run_rotation
+assert_eq "$RC $(keys)" "0 proton-1-s staging;proton-1 own;" "the live slot never gets the staging key"
+assert_eq "$(grep -c 'ns-proton-1-s .*--slot staging' "$FIX/agent.log")" 1 "in staging the agent sees the staging key's certificate"
+assert_eq "$(grep -c '^ns-proton-1 .*--slot proton-1' "$FIX/agent.log")" 1 "on the live slot it sees the slot's own"
+assert_eq "$(find "$TMP/auto" -name '*.staging' | wc -l | tr -d ' ')" 0 "no staging conf is left behind"
+echo "staging key: one rotation at a time"
+one_pass; exec 7>"$TMP/run/staging-key.lock"; flock -n 7; run_rotation; exec 7>&-
+assert_eq "$RC $(keys)" "0 proton-1-s own;proton-1 own;" "a rotation that finds it taken uses the slot's own key"
+echo "staging key: an account without room for it"
+reset; printf '10.0.0.4\n10.0.0.5\n' > "$FIX/mint.queue"; touch "$FIX/no.staging"
+printf '1|3|4|PASS|a=challenge|\n0|4|4|PASS|a=clean|\n' > "$FIX/probe.queue"; run_rotation
+assert_eq "$RC $(keys)" "0 proton-1-s own;proton-1-s own;proton-1 own;" "the slot's own key takes over"
+assert_eq "$(grep -c -- '--staging-key' "$FIX/mint.log")" 1 "and the key is asked for once, not on every attempt"
+echo "staging key: off, or with no live tunnel to protect"
+one_pass; run_rotation PROTEUS_STAGING_KEY=off
+assert_eq "$(keys)" "proton-1-s own;proton-1 own;" "PROTEUS_STAGING_KEY=off"
+one_pass; rm -f "$TMP/state/proton-1.state"; run_rotation
+assert_eq "$(keys)" "proton-1-s own;proton-1 own;" "a slot that has no exit yet"
 
 # --- the initial mint's fallback ----------------------------------------------
 # PROTEUS_INITIAL_MINT=1 comes from the installer only. A slot that has never had

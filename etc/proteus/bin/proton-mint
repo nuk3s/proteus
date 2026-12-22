@@ -43,11 +43,12 @@ Usage:
   proton-mint --renew-cert --slot proton-1      # renew one slot's certificate (same key)
   proton-mint --refresh-app-version             # update the app version from versions.yml
 
---fit mints and registers nothing. It prints KEY=value lines: tier (0 is a free
-account) and max_connections, both left out when unknown, tunnels (the slots
-plus the DNS tunnel), country, servers (usable entry IPs), servers_streaming
-(those with Proton's streaming flag), cities, and, when servers is 0, countries
-(the ones that have a usable server).
+--fit mints and registers nothing. It prints KEY=value lines: tier (0 is a
+free account) and max_connections, both left out when unknown, tunnels (the
+slots, the DNS tunnel, and the one that tests candidates), country, servers
+(usable entry IPs), servers_streaming (those with Proton's streaming flag),
+cities, and, when servers is 0, countries (the ones that have a usable
+server).
 
 Exit codes:
   0 success (config path on stdout)
@@ -356,7 +357,7 @@ async def do_fit(api, session, args: argparse.Namespace) -> int:
         print(f"tier={tier}")
     if isinstance(limit, int):
         print(f"max_connections={limit}")
-    print(f"tunnels={args.slots + 1}", flush=True)
+    print(f"tunnels={args.slots + 2}", flush=True)
     if tier is None:
         print("fit: the account's tier is unknown", file=sys.stderr)
         return 2
@@ -370,6 +371,65 @@ async def do_fit(api, session, args: argparse.Namespace) -> int:
     for key, value in mint_logic.fit_facts(sl.logicals, args.country, tier, ServerFeatureEnum.STREAMING):
         print(f"{key}={value}")
     return 0
+
+
+async def slot_key(session, name: str, device_name: str, netshield: int, *,
+                   force: bool = False):
+    """(KeyHandler, marker) for the key kept under `name`. A key that exists is
+    reused with marker None and NO re-POST (Proton 409s a re-registered key). A
+    fresh one is registered persistently first, and its files are written only on
+    success, so a failed POST leaves nothing and is retried next run. That
+    failure is printed and gives (None, None)."""
+    keyfile = _keyfile(name)
+    if keyfile.exists() and not force:
+        return KeyHandler(base64.b64decode(keyfile.read_text().strip())), None
+    kh = KeyHandler()
+    try:
+        resp = await register_persistent(session, kh, device_name, netshield)
+    except Exception as e:
+        if app_version.is_retired(e):
+            raise app_version.Retired(str(e)) from e
+        print(f"persistent register failed for {name}: {e}", file=sys.stderr)
+        return None, None
+    if resp.get("Mode") != "persistent":
+        print(f"register for {name}: expected Mode=persistent, got {resp.get('Mode')}",
+              file=sys.stderr)
+        return None, None
+    marker = {
+        "device_name": resp.get("DeviceName"),
+        "serial": resp.get("SerialNumber"),
+        "expiration": resp.get("ExpirationTime"),
+        "registered_at": int(time.time()),
+    }
+    keyfile.write_text(kh.ed25519_sk_str + "\n")
+    os.chmod(keyfile, 0o600)
+    _markerfile(name).write_text(json.dumps(marker) + "\n")
+    os.chmod(_markerfile(name), 0o600)
+    if resp.get("Certificate"):
+        try:
+            save_cert(name, resp["Certificate"])
+        except OSError as e:
+            print(f"could not save the certificate for {name}: {e}", file=sys.stderr)
+    print(f"# registered persistent device {device_name} "
+          f"serial={marker['serial']} expires={marker['expiration']}", file=sys.stderr)
+    return kh, marker
+
+
+async def write_staging_conf(session, args, out_path: Path, header: str, physical) -> None:
+    """Write <conf>.staging: the same server with the gateway's staging key, so a
+    test of the server does not disturb the live tunnel that holds the slot's own
+    key. Without it the caller stages the normal conf, so a failure here (an
+    account with no room for another device) is only reported."""
+    kh, _marker = await slot_key(session, args.staging_key, f"proteus-{args.staging_key}",
+                                 args.netshield)
+    if kh is None:
+        print("no staging key; the candidate is tested with the slot's own key", file=sys.stderr)
+        return
+    path = Path(f"{out_path}.staging")
+    path.touch(mode=0o600)
+    path.write_text(header + f"# key={args.staging_key}\n" + render_wg_conf(
+        private_key=kh.x25519_sk_str, server_pk=physical.x25519_pk,
+        endpoint_ip=physical.entry_ip))
 
 
 async def run(args: argparse.Namespace, version: str) -> int:
@@ -494,46 +554,11 @@ async def run(args: argparse.Namespace, version: str) -> int:
 
     Path(KEYS_DIR).mkdir(parents=True, exist_ok=True)
     os.chmod(KEYS_DIR, 0o700)
-    keyfile = _keyfile(args.slot)
     device_name = args.device_name or f"proteus-{args.slot}"
-
-    # keyfile present (and no --force-new-key) == key already registered: reuse,
-    # rotate server only, NO re-POST (Proton 409s a re-registered key).
-    marker = None
-    if keyfile.exists() and not args.force_new_key:
-        kh = KeyHandler(base64.b64decode(keyfile.read_text().strip()))
-    else:
-        # Fresh key: register it persistently, and only persist the keyfile on
-        # success so a failed POST leaves nothing and is retried next run.
-        kh = KeyHandler()
-        try:
-            resp = await register_persistent(session, kh, device_name, args.netshield)
-        except Exception as e:
-            if app_version.is_retired(e):
-                raise app_version.Retired(str(e)) from e
-            print(f"persistent register failed for {args.slot}: {e}", file=sys.stderr)
-            return 3
-        if resp.get("Mode") != "persistent":
-            print(f"register for {args.slot}: expected Mode=persistent, got {resp.get('Mode')}",
-                  file=sys.stderr)
-            return 3
-        marker = {
-            "device_name": resp.get("DeviceName"),
-            "serial": resp.get("SerialNumber"),
-            "expiration": resp.get("ExpirationTime"),
-            "registered_at": int(time.time()),
-        }
-        keyfile.write_text(kh.ed25519_sk_str + "\n")
-        os.chmod(keyfile, 0o600)
-        _markerfile(args.slot).write_text(json.dumps(marker) + "\n")
-        os.chmod(_markerfile(args.slot), 0o600)
-        if resp.get("Certificate"):
-            try:
-                save_cert(args.slot, resp["Certificate"])
-            except OSError as e:
-                print(f"could not save the certificate for {args.slot}: {e}", file=sys.stderr)
-        print(f"# registered persistent device {device_name} "
-              f"serial={marker['serial']} expires={marker['expiration']}", file=sys.stderr)
+    kh, marker = await slot_key(session, args.slot, device_name, args.netshield,
+                                force=args.force_new_key)
+    if kh is None:
+        return 3
 
     conf = render_wg_conf(
         private_key=kh.x25519_sk_str,
@@ -558,6 +583,8 @@ async def run(args: argparse.Namespace, version: str) -> int:
     )
     out_path.write_text(header + conf)
     os.chmod(out_path, 0o600)
+    if args.staging_key:
+        await write_staging_conf(session, args, out_path, header, physical)
     print(out_path)
     return 0
 
@@ -577,6 +604,9 @@ def main() -> int:
                    help="0=off 1=malware 2=malware+ads+trackers (default from PROTEUS_NETSHIELD_LEVEL)")
     p.add_argument("--out-dir", default="/etc/proteus/wg/proton/auto")
     p.add_argument("--device-name", default=None)
+    p.add_argument("--staging-key", default=None, metavar="NAME",
+                   help="also write <conf>.staging, the same server with the key NAME, "
+                        "registered on first use (rotate-slot.sh tests candidates with it)")
     p.add_argument("--force-new-key", action="store_true",
                    help="generate and register a new key for this slot (for a revoked "
                         "or lost key or a new NetShield level; --renew-cert renews a "

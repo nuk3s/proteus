@@ -487,6 +487,17 @@ and the keyfile is written only on a successful POST so its presence means
 "registered". Rotation reuses the key and changes only the server. Persistent
 keys coexist, each counts as one concurrent connection against the account cap,
 and work on any server with no re-POST. Certs are minted for 365 days.
+A live tunnel still loses traffic while its key is in use on a second server,
+so a rotation tests its candidates with one spare key, `keys/staging.ed25519`
+(device `proteus-staging`). On one gateway, two rotations of the same slot were
+measured: 10 of 52 requests through the live tunnel failed without the spare
+key, and 0 of 148 failed with it. The spare key serves one rotation at a time.
+A rotation that finds it taken, or an account with no room for the device, uses
+the slot's own key, and that slot then loses traffic while its candidates are
+tested. `PROTEUS_STAGING_KEY=off` in `proteus-local.env` turns the spare key
+off. The chosen server is then used with the slot's own key, and Proton can
+assign it a different exit address from the tested one. That also happened
+before the spare key existed, and the checks during probation cover it.
 Registering the same key a second time gets the 409, but renewing it does not.
 A renewal, which is the request that the "Extend" button on
 account.protonvpn.com sends, repeats the registration body with `"Renew": true`

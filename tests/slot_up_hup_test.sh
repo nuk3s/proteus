@@ -91,7 +91,7 @@ for args in "proton-3-s 103" "proton-9-s 109" "dns-6" "dns-6 6" "dns-99 99"; do
     rc=0; up "${argv[@]}" || rc=$?
     assert_eq "$rc:$(cat "$WORK/systemctl.log")" "0:" "vpnns-up.sh $args: no SIGHUP"
 done
-assert_eq "$(grep -c '"$BIN"/vpnns-up.sh "$STAGE_NAME" "$conf" "$STAGE_IDX"' "$ROOT/etc/proteus/bin/rotate-slot.sh")" "1" \
+assert_eq "$(grep -c '"$BIN"/vpnns-up.sh "$STAGE_NAME" "$stage_conf" "$STAGE_IDX"' "$ROOT/etc/proteus/bin/rotate-slot.sh")" "1" \
     "rotate-slot.sh stages under \$STAGE_NAME with an index override (what the staging case above runs)"
 assert_eq "$(grep -c 'STAGE_NAME="${SLOT}-s"' "$ROOT/etc/proteus/bin/rotate-slot.sh")" "1" \
     "... and \$STAGE_NAME is proton-N-s"
